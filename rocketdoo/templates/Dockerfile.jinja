@@ -60,11 +60,23 @@ RUN git config --global http.postBuffer 104857600
 # Este Dockerfile se renderiza UNA sola vez, en `rkd init`, asi que no puede
 # decidir ahi algo que el usuario cambia despues desde la GUI (agregar o sacar
 # repos de gitman). Por eso el gitman.yaml entra por glob y el install queda
-# bajo una guarda: sin el archivo se omite, con el archivo se instala.
-RUN if [ -f /usr/lib/python3/dist-packages/odoo/gitman.yaml ]; then \
+# bajo una guarda.
+#
+# La guarda pregunta si el archivo declara FUENTES, no si existe: `gitman
+# install` sale 1 cuando no hay ninguna --imprimiendo "Installed 0
+# dependencies"-- y eso abortaba el build (#353). Un gitman.yaml con
+# `sources: []` no es un caso raro: es lo que deja la GUI al inicializar el
+# archivo y al quitar el ultimo repo, o sea las dos puntas del flujo que #348
+# vino a arreglar.
+#
+# Se pregunta con PyYAML, que ya esta en la imagen porque gitman depende de el,
+# y no con grep: `sources:` aparece igual en un archivo vacio y en uno lleno.
+# Cualquier fallo de esa lectura --archivo ausente, YAML roto, permisos-- cae
+# en el else, que es lo mismo que hacia la version anterior sin el archivo.
+RUN if python3 -c "import yaml; raise SystemExit(0 if (yaml.safe_load(open('/usr/lib/python3/dist-packages/odoo/gitman.yaml')) or {}).get('sources') else 1)" 2>/dev/null; then \
         gitman install -r /usr/lib/python3/dist-packages/odoo/; \
     else \
-        echo "no gitman.yaml in the project, skipping"; \
+        echo "no gitman sources in the project, skipping"; \
     fi
 
 # El requirements.txt del proyecto: lo que sus modulos declaran en
