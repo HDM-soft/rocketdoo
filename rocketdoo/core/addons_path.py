@@ -83,7 +83,7 @@ def ensure_addons_path(project_root: Path | str) -> tuple[str, list[str]]:
         "updated" - the addons_path option was rewritten; changes lists the
                     entries added ("+path") and removed ("-path"), or
                     COLLAPSED when only the option's layout changed.
-        "failed"  - the file could not be written; changes holds the reason.
+        "failed"  - the file could not be read or written; changes holds the reason.
 
     Entries outside CONTAINER_ADDONS_ROOT (Odoo's default, enterprise,
     Gitman's external_addons, user paths) are kept as-is, in their original
@@ -97,14 +97,15 @@ def ensure_addons_path(project_root: Path | str) -> tuple[str, list[str]]:
         return "missing", []
 
     discovered = discover(project_root)
-    current_paths = read_addons_path(odoo_conf)
-    new_paths, changes = merge_managed(current_paths, discovered, _is_managed)
 
     try:
+        current_paths = read_addons_path(odoo_conf)
+        new_paths, changes = merge_managed(current_paths, discovered, _is_managed)
         written = write_addons_path(odoo_conf, new_paths)
-    except OSError as error:
-        # Called from `rkd up` and from the GUI: a config we cannot write is
-        # a reason to warn, never a reason to leave the project down.
+    except (OSError, ValueError) as error:
+        # Called from `rkd up` and from the GUI: a config we cannot read or
+        # write is a reason to warn, never a reason to leave the project down.
+        # ValueError covers UnicodeDecodeError.
         return "failed", [str(error)]
 
     if not written:

@@ -18,7 +18,7 @@ DEFAULT_PORT = 8070
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 
 
-async def _stream_process(websocket: WebSocket, cmd: list[str], timeout: float = 600.0) -> None:
+async def _stream_process(websocket: WebSocket, cmd: list[str], timeout: float = 600.0, cwd: Path | None = None) -> None:
     """Stream a subprocess's combined stdout/stderr over an already-accepted websocket.
 
     Emits each line as its own text message, then a final ``\\x00exit:{code}``
@@ -33,6 +33,7 @@ async def _stream_process(websocket: WebSocket, cmd: list[str], timeout: float =
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            cwd=cwd,
         )
         while True:
             line = await asyncio.wait_for(process.stdout.readline(), timeout=timeout)
@@ -178,11 +179,32 @@ def create_app(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str | N
     _DOCKER_CMDS = {
         "up": ["docker", "compose", "up", "-d"],
         "build": ["docker", "compose", "build"],
+        "rebuild": ["docker", "compose", "up", "-d", "--build"],
         "down": ["docker", "compose", "down"],
         "restart": ["docker", "compose", "restart"],
         "stop": ["docker", "compose", "stop"],
         "pull": ["docker", "compose", "pull"],
     }
+
+    # The actions that bring Odoo back up with whatever odoo.conf says, the
+    # same three docker_cli.sync_addons_path covers. `build` only makes an
+    # image, so the conf it would read is not used until a later up: the
+    # Dockerfile bakes config/odoo.conf in, but the compose file mounts
+    # ./config over /etc/odoo, so the baked copy never wins at runtime.
+    _SYNC_BEFORE = ("up", "restart", "rebuild")
+
+    async def _sync_addons_path(websocket: WebSocket, root: Path) -> None:
+        action, changes = await run_in_threadpool(ensure_addons_path, root)
+        if action == "updated":
+            message = f"[rkd] addons_path updated: {', '.join(changes)}"
+        elif action == "failed":
+            message = f"[rkd] could not update addons_path: {', '.join(changes)}"
+        else:
+            return
+        try:
+            await websocket.send_text(message)
+        except Exception:
+            pass
 
     @app.websocket("/ws/docker/{action}")
     async def ws_docker_action(websocket: WebSocket, action: str):
@@ -193,7 +215,10 @@ def create_app(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str | N
             await websocket.send_text("\x00exit:1")
             await websocket.close()
             return
-        await _stream_process(websocket, cmd)
+        root = Path.cwd()
+        if action in _SYNC_BEFORE:
+            await _sync_addons_path(websocket, root)
+        await _stream_process(websocket, cmd, cwd=root)
 
     @app.websocket("/ws/odoo/update")
     async def ws_odoo_update(websocket: WebSocket, module: str, db: str):
@@ -204,18 +229,14 @@ def create_app(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str | N
         # loop they froze the GUI, log WebSockets included -- the same bug #287
         # fixes on the REST side. One cwd read, passed to both.
         root = Path.cwd()
-        action, changes = await run_in_threadpool(ensure_addons_path, root)
-        if action == "updated":
-            await websocket.send_text(f"[rkd] addons_path updated: {', '.join(changes)}")
-        elif action == "failed":
-            await websocket.send_text(f"[rkd] could not update addons_path: {', '.join(changes)}")
+        await _sync_addons_path(websocket, root)
         cmd, error = await run_in_threadpool(build_update_command, module, db)
         if error:
             await websocket.send_text(f"[error] {error}")
             await websocket.send_text("\x00exit:1")
             await websocket.close()
             return
-        await _stream_process(websocket, cmd)
+        await _stream_process(websocket, cmd, cwd=root)
 
     @app.websocket("/ws/logs/{container_name}")
     async def ws_logs(websocket: WebSocket, container_name: str, tail: int = 150):
