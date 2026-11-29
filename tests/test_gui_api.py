@@ -566,6 +566,65 @@ class TestTheGitmanEditorSurvivesTheUsersYaml:
         assert saved.json().get("ok") is True
 
 
+class TestSavingGitmanSyncsTheProject:
+    ODOO = "/usr/lib/python3/dist-packages/odoo"
+
+    def _save(self, client, *names):
+        sources = [{"name": n, "repo": f"https://github.com/OCA/{n}.git", "rev": "18.0"} for n in names]
+        return client.post("/api/gitman", json={"sources": sources}).json()
+
+    def _addons_path(self, project_dir):
+        from rocketdoo.core.odoo_conf import read_addons_path
+
+        return read_addons_path(project_dir / "config" / "odoo.conf")
+
+    def _project(self, project_dir):
+        (project_dir / "config").mkdir()
+        (project_dir / "config" / "odoo.conf").write_text(f"[options]\naddons_path = {self.ODOO}/addons\n")
+
+    def test_a_saved_source_reaches_the_addons_path_and_a_removed_one_leaves(self, client, project_dir):
+        self._project(project_dir)
+
+        body = self._save(client, "web", "sale")
+        assert f"{self.ODOO}/external_addons/web" in self._addons_path(project_dir)
+        assert body["action"] == "updated"
+        assert f"+{self.ODOO}/external_addons/web" in body["changes"]
+
+        self._save(client, "sale")
+        paths = self._addons_path(project_dir)
+        assert f"{self.ODOO}/external_addons/web" not in paths
+        assert f"{self.ODOO}/external_addons/sale" in paths
+
+    def test_the_users_location_survives_a_save(self, client, project_dir):
+        self._project(project_dir)
+        (project_dir / "gitman.yaml").write_text("location: oca_addons\nsources: []\n")
+
+        self._save(client, "web")
+
+        assert f"{self.ODOO}/oca_addons/web" in self._addons_path(project_dir)
+        assert "location: oca_addons" in (project_dir / "gitman.yaml").read_text()
+
+    def test_an_explicit_location_is_written(self, client, project_dir):
+        self._project(project_dir)
+        client.post("/api/gitman", json={"sources": [], "location": "oca_addons"})
+
+        assert "location: oca_addons" in (project_dir / "gitman.yaml").read_text()
+
+    def test_the_response_reports_the_dockerfile(self, client, project_dir):
+        self._project(project_dir)
+        (project_dir / "Dockerfile").write_text(f"#COPY ./gitman.yaml {self.ODOO}/\n#RUN gitman install -r {self.ODOO}/\n")
+
+        assert self._save(client, "web")["dockerfile"] == "patched"
+
+    def test_a_missing_conf_and_dockerfile_do_not_fail_the_save(self, client, project_dir):
+        body = self._save(client, "web")
+
+        assert body["ok"] is True
+        assert body["action"] == "missing"
+        assert body["dockerfile"] == "manual"
+        assert len(body["dockerfile_missing"]) == 2
+
+
 class TestTheGuiDoesNotWriteCredentialsOutsideAProject:
     """The CLI wizards need a `cd` too far to land outside a project; the GUI
     gets there with a button -- /api/workspace/navigate accepts any directory

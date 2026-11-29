@@ -1,17 +1,12 @@
 FROM odoo:{{odoo_version}}
 
 COPY ./config/odoo.conf /etc/odoo/
-{% if use_third_party_repos %}
-COPY ./gitman.yaml /usr/lib/python3/dist-packages/odoo/
-{% else %}
-#COPY ./gitman.yaml /usr/lib/python3/dist-packages/odoo/
-{% endif %}
-# El requirements.txt del proyecto viaja en el MISMO COPY, no en uno propio: un
+# El requirements.txt y el gitman.yaml del proyecto viajan en el MISMO COPY, no en uno propio: un
 # COPY cuya unica fuente es un glob sin coincidencias lo rechaza el builder
 # clasico ("COPY failed: no source files were specified"), y `docker compose
 # build` honra DOCKER_BUILDKIT=0 y cae a ese builder. Con una fuente que siempre
 # existe al lado, los dos builders lo aceptan con y sin el archivo (#336).
-COPY ./install_dependencies.sh requirements.tx[t] /usr/lib/python3/dist-packages/odoo/
+COPY ./install_dependencies.sh requirements.tx[t] gitman.yam[l] /usr/lib/python3/dist-packages/odoo/
 
 USER root
 
@@ -61,11 +56,16 @@ RUN . /etc/os-release && \
 
 RUN git config --global http.postBuffer 104857600
 #RUN git config --global http.retry 5
-{% if use_third_party_repos %}
-RUN gitman install -r /usr/lib/python3/dist-packages/odoo/
-{% else %}
-#RUN gitman install -r /usr/lib/python3/dist-packages/odoo/
-{% endif %}
+
+# Este Dockerfile se renderiza UNA sola vez, en `rkd init`, asi que no puede
+# decidir ahi algo que el usuario cambia despues desde la GUI (agregar o sacar
+# repos de gitman). Por eso el gitman.yaml entra por glob y el install queda
+# bajo una guarda: sin el archivo se omite, con el archivo se instala.
+RUN if [ -f /usr/lib/python3/dist-packages/odoo/gitman.yaml ]; then \
+        gitman install -r /usr/lib/python3/dist-packages/odoo/; \
+    else \
+        echo "no gitman.yaml in the project, skipping"; \
+    fi
 
 # El requirements.txt del proyecto: lo que sus modulos declaran en
 # external_dependencies. install_dependencies.sh no lo cubre, porque los

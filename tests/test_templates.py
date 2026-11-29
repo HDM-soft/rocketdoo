@@ -240,14 +240,26 @@ class TestProjectDockerfile:
     def test_exposes_the_debug_port(self):
         assert "8888" in render("Dockerfile.jinja", **PROJECT_CONTEXT)
 
-    def test_gitman_is_skipped_without_third_party_repos(self):
-        raw = render("Dockerfile.jinja", **{**PROJECT_CONTEXT, "use_third_party_repos": False})
-        active = [ln for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-        assert not any("gitman install" in ln for ln in active)
+    def test_render_does_not_depend_on_third_party_repos(self):
+        on = render("Dockerfile.jinja", **{**PROJECT_CONTEXT, "use_third_party_repos": True})
+        off = render("Dockerfile.jinja", **{**PROJECT_CONTEXT, "use_third_party_repos": False})
+        assert on == off
 
-    def test_gitman_is_wired_in_with_third_party_repos(self):
-        raw = render("Dockerfile.jinja", **{**PROJECT_CONTEXT, "use_third_party_repos": True})
-        assert "gitman" in raw
+    def test_no_copy_has_a_glob_as_its_only_source(self):
+        raw = render("Dockerfile.jinja", **PROJECT_CONTEXT)
+        copies = [ln.split()[1:-1] for ln in raw.splitlines() if ln.startswith("COPY ")]
+        assert copies
+        for sources in copies:
+            assert any("[" not in src for src in sources)
+        gitman = next(src for src in copies if "gitman.yam[l]" in src)
+        assert "./install_dependencies.sh" in gitman
+
+    def test_gitman_install_is_guarded_and_never_commented(self):
+        raw = render("Dockerfile.jinja", **PROJECT_CONTEXT)
+        lines = raw.splitlines()
+        idx = next(i for i, ln in enumerate(lines) if "gitman install" in ln and not ln.lstrip().startswith("#"))
+        assert "if [ -f /usr/lib/python3/dist-packages/odoo/gitman.yaml ]" in lines[idx - 1]
+        assert not any(ln.lstrip().startswith("#") and "gitman install" in ln for ln in lines)
 
 
 class TestOdooConf:
