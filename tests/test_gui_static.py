@@ -950,6 +950,34 @@ def test_the_mailpit_ports_are_not_hardcoded():
     assert "mail.smtp_port" in html
 
 
+def test_rebuild_goes_through_the_terminal_not_the_removed_build_endpoint():
+    """The gitman button posted to /docker/build, which builds the image but
+    leaves the containers on the old one and dies at 300 s."""
+    html = INDEX_HTML.read_text()
+
+    assert "/docker/build" not in html
+    assert 'url="/ws/docker/rebuild"' in html
+    assert "docker('rebuild')" in html
+
+
+def test_rebuild_and_module_update_exclude_each_other():
+    """A rebuild recreates the container a module update execs into, so both
+    entry points read one shared flag and say why they are disabled."""
+    html = INDEX_HTML.read_text()
+
+    assert "dockerOp.value !== 'rebuild'" in html
+    assert html.count("dockerOp!==''") == 2
+    assert html.count("$t('rebuildBlockedByUpdate')") == 2
+    assert "t('updateReasonRebuild')" in html
+
+
+def test_the_panel_terminal_is_labelled_with_the_command_that_runs():
+    html = INDEX_HTML.read_text()
+
+    assert "'docker compose '+termAction" not in html
+    assert "'up -d --build'" in html
+
+
 def test_the_mailpit_card_does_not_offer_a_link_to_a_stopped_container():
     """The ports come from the compose, which declares them whether the block
     is commented or not, so the card showed a port for a disabled service and

@@ -545,9 +545,11 @@ def gitman_init(force):
     """Create gitman.yaml for third-party Odoo repositories."""
     from rocketdoo.core.gitman_config import (
         detect_repo_type,
+        enable_gitman_in_dockerfile,
         extract_repo_name_from_url,
         generate_gitman_yaml,
-        update_odoo_conf_with_gitman,
+        missing_gitman_dockerfile_lines,
+        sync_odoo_conf_with_gitman,
     )
 
     if not project_exists():
@@ -626,13 +628,24 @@ def gitman_init(force):
 
     # Update odoo.conf if it exists and there are sources
     odoo_conf_path = Path.cwd() / "config" / "odoo.conf"
-    if gitman_sources and odoo_conf_path.exists():
-        update_odoo_conf_with_gitman(odoo_conf_path, gitman_sources)
-        console.print("[green]✓[/green] [bold]config/odoo.conf[/bold] updated with new addons paths")
+    if odoo_conf_path.exists():
+        action, changes = sync_odoo_conf_with_gitman(odoo_conf_path, gitman_path)
+        if action in ("updated", "ok"):
+            console.print("[green]✓[/green] [bold]config/odoo.conf[/bold] updated with new addons paths")
+        else:
+            console.print(f"[yellow]⚠  config/odoo.conf not updated ({action}): {', '.join(changes)}[/yellow]")
     elif gitman_sources and not odoo_conf_path.exists():
         console.print("[yellow]⚠  config/odoo.conf not found — update addons_path manually.[/yellow]")
 
     if gitman_sources:
+        dockerfile = Path.cwd() / "Dockerfile"
+        outcome = enable_gitman_in_dockerfile(dockerfile)
+        if outcome == "patched":
+            console.print("[green]✓[/green] [bold]Dockerfile[/bold] now runs gitman install")
+        elif outcome == "manual":
+            console.print("[yellow]⚠  Dockerfile does not run gitman; add these lines:[/yellow]")
+            for line in missing_gitman_dockerfile_lines(dockerfile):
+                console.print(f"  {line}")
         console.print("\n[dim]Next step: rebuild the Docker image so gitman installs the repos:[/dim]")
         console.print("  [bold cyan]rkd build --rebuild[/bold cyan]")
 

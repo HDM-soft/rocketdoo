@@ -14,7 +14,7 @@ from rocketdoo.core.gitman_config import (
     detect_repo_type,
     extract_repo_name_from_url,
     generate_gitman_yaml,
-    update_odoo_conf_with_gitman,
+    sync_odoo_conf_with_gitman,
 )
 from rocketdoo.core.models.profiles import SUPPORTED_ODOO_VERSIONS, get_golden_path, get_release
 from rocketdoo.core.port_validation import (
@@ -413,7 +413,7 @@ def generate_project(
             # Update odoo.conf if there are configured repositories
             if gitman_sources and odoo_conf_path.exists():
                 click.echo("📝 Updating odoo.conf with external_addons paths...")
-                update_odoo_conf_with_gitman(odoo_conf_path, gitman_sources)
+                sync_odoo_conf_with_gitman(odoo_conf_path, gitman_path)
                 click.echo("✅ Addons_path configuration updated")
             elif gitman_sources:
                 click.echo("⚠️  odoo.conf not found, addons_path update skipped")

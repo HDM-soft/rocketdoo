@@ -240,14 +240,65 @@ class TestProjectDockerfile:
     def test_exposes_the_debug_port(self):
         assert "8888" in render("Dockerfile.jinja", **PROJECT_CONTEXT)
 
-    def test_gitman_is_skipped_without_third_party_repos(self):
-        raw = render("Dockerfile.jinja", **{**PROJECT_CONTEXT, "use_third_party_repos": False})
-        active = [ln for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-        assert not any("gitman install" in ln for ln in active)
+    def test_render_does_not_depend_on_third_party_repos(self):
+        on = render("Dockerfile.jinja", **{**PROJECT_CONTEXT, "use_third_party_repos": True})
+        off = render("Dockerfile.jinja", **{**PROJECT_CONTEXT, "use_third_party_repos": False})
+        assert on == off
 
-    def test_gitman_is_wired_in_with_third_party_repos(self):
-        raw = render("Dockerfile.jinja", **{**PROJECT_CONTEXT, "use_third_party_repos": True})
-        assert "gitman" in raw
+    def test_no_copy_has_a_glob_as_its_only_source(self):
+        raw = render("Dockerfile.jinja", **PROJECT_CONTEXT)
+        copies = [ln.split()[1:-1] for ln in raw.splitlines() if ln.startswith("COPY ")]
+        assert copies
+        for sources in copies:
+            assert any("[" not in src for src in sources)
+        gitman = next(src for src in copies if "gitman.yam[l]" in src)
+        assert "./install_dependencies.sh" in gitman
+
+    def test_gitman_install_is_guarded_and_never_commented(self):
+        raw = render("Dockerfile.jinja", **PROJECT_CONTEXT)
+        lines = raw.splitlines()
+        idx = next(i for i, ln in enumerate(lines) if "gitman install" in ln and not ln.lstrip().startswith("#"))
+        assert "if " in lines[idx - 1]
+        assert not any(ln.lstrip().startswith("#") and "gitman install" in ln for ln in lines)
+
+    def test_the_guard_asks_for_sources_not_for_the_file(self):
+        """`gitman install` exits 1 with no sources, printing "Installed 0
+        dependencies", so a gitman.yaml the GUI just initialized aborted the
+        build (#353). Existing is not the same question as having work to do."""
+        raw = render("Dockerfile.jinja", **PROJECT_CONTEXT)
+        guard = next(ln for ln in raw.splitlines() if "gitman install" in ln and not ln.lstrip().startswith("#"))
+        guard = raw.splitlines()[raw.splitlines().index(guard) - 1]
+        assert "[ -f " not in guard
+        assert "sources" in guard
+
+    def test_the_guard_decides_what_the_runtime_decides(self):
+        """The guard is a python3 -c that this test runs verbatim, so it cannot
+        drift from what the build does: each gitman.yaml below gets the same
+        answer here and in the image."""
+        import re
+        import subprocess
+        import sys
+        import tempfile
+
+        raw = render("Dockerfile.jinja", **PROJECT_CONTEXT)
+        guard = next(ln for ln in raw.splitlines() if ln.lstrip().startswith("RUN if python3 -c"))
+        snippet = re.search(r'python3 -c "(.+?)" 2>/dev/null', guard).group(1).replace("\\'", "'")
+
+        cases = {
+            "location: x\nsources:\n  - repo: https://x/y.git\n    name: y\n": 0,
+            "location: x\nsources: []\n": 1,
+            "": 1,
+            "sources:\n  - [ roto\n": 1,
+        }
+        for text, expected in cases.items():
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as handle:
+                handle.write(text)
+            code = snippet.replace("/usr/lib/python3/dist-packages/odoo/gitman.yaml", handle.name)
+            result = subprocess.run([sys.executable, "-c", code], capture_output=True)
+            assert result.returncode == expected, f"{text!r} gave {result.returncode}"
+
+        missing = snippet.replace("/usr/lib/python3/dist-packages/odoo/gitman.yaml", "/nonexistent/gitman.yaml")
+        assert subprocess.run([sys.executable, "-c", missing], capture_output=True).returncode != 0
 
 
 class TestOdooConf:

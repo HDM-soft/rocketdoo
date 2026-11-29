@@ -14,9 +14,14 @@ comment does not end a value.
 """
 
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 OPTION = "addons_path"
+
+# The one change a rewrite can make without any entry changing, reported by both
+# callers of merge_managed() in place of an empty change list.
+COLLAPSED = "collapsed to a single line"
 
 _DELIMITERS = "=:"
 _CONTINUATION = re.compile(r"^[ \t]")
@@ -132,3 +137,36 @@ def write_addons_path(conf_path: Path, entries: list[str]) -> bool:
         handle.write(new_text)
 
     return True
+
+
+def merge_managed(current: list[str], desired: list[str], is_managed: Callable[[str], bool]) -> tuple[list[str], list[str]]:
+    """(entries, changes): `desired` replaces the managed block of `current`.
+
+    A managed entry that is still desired stays exactly where it is, so a
+    foreign path listed between two of ours keeps its place in the order Odoo
+    resolves modules by. What is new goes behind the last managed entry, or at
+    the end when `current` lists none of ours yet. `changes` holds "+path" for
+    each entry added and "-path" for each one pruned.
+    """
+    managed = [path for path in current if is_managed(path)]
+
+    entries: list[str] = []
+    pending = list(desired)
+    insert_at = None
+    for path in current:
+        if not is_managed(path):
+            entries.append(path)
+            continue
+        if insert_at is None:
+            insert_at = len(entries)
+        if path in pending:
+            entries.append(path)
+            pending.remove(path)
+            insert_at = len(entries)
+    if insert_at is None:
+        insert_at = len(entries)
+    entries[insert_at:insert_at] = pending
+
+    changes = [f"+{path}" for path in desired if path not in managed]
+    changes += [f"-{path}" for path in managed if path not in desired]
+    return entries, changes
