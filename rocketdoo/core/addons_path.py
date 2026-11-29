@@ -10,11 +10,9 @@ touching any other option in the file.
 from pathlib import Path
 
 from rocketdoo.core.module_scanner import ModuleScanner
-from rocketdoo.core.odoo_conf import read_addons_path, write_addons_path
+from rocketdoo.core.odoo_conf import COLLAPSED, merge_managed, read_addons_path, write_addons_path
 
 CONTAINER_ADDONS_ROOT = "/usr/lib/python3/dist-packages/odoo/extra-addons"
-
-COLLAPSED = "collapsed to a single line"
 
 _EXCLUDE_PATTERNS = [
     "*/tests/*",
@@ -100,31 +98,7 @@ def ensure_addons_path(project_root: Path | str) -> tuple[str, list[str]]:
 
     discovered = discover(project_root)
     current_paths = read_addons_path(odoo_conf)
-    managed = [path for path in current_paths if _is_managed(path)]
-
-    # A managed entry that is still discovered stays exactly where it is, so a
-    # foreign path listed between two of ours keeps its place in the order Odoo
-    # resolves modules by. What is new goes behind the last managed entry, or
-    # at the end when the option lists none of ours yet.
-    new_paths: list[str] = []
-    pending = list(discovered)
-    insert_at = None
-    for path in current_paths:
-        if not _is_managed(path):
-            new_paths.append(path)
-            continue
-        if insert_at is None:
-            insert_at = len(new_paths)
-        if path in pending:
-            new_paths.append(path)
-            pending.remove(path)
-            insert_at = len(new_paths)
-    if insert_at is None:
-        insert_at = len(new_paths)
-    new_paths[insert_at:insert_at] = pending
-
-    changes = [f"+{path}" for path in discovered if path not in managed]
-    changes += [f"-{path}" for path in managed if path not in discovered]
+    new_paths, changes = merge_managed(current_paths, discovered, _is_managed)
 
     try:
         written = write_addons_path(odoo_conf, new_paths)

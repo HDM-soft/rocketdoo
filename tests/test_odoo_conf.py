@@ -10,7 +10,7 @@ import configparser
 
 import pytest
 
-from rocketdoo.core.odoo_conf import read_addons_path, write_addons_path
+from rocketdoo.core.odoo_conf import merge_managed, read_addons_path, write_addons_path
 
 SINGLE = """[options]
 addons_path = /odoo/enterprise,/odoo/extra-addons
@@ -253,3 +253,34 @@ class TestWrite:
         assert read_addons_path(conf) == []
         assert write_addons_path(conf, ["/odoo/a"]) is True
         assert conf.read_text() == "[options]\nfoo = bar,\n    addons_path = /odoo/x\naddons_path = /odoo/a\n"
+
+
+class TestMergeManaged:
+    @staticmethod
+    def mine(path):
+        return path.startswith("/mine")
+
+    def test_a_foreign_entry_keeps_its_order_and_position(self):
+        current = ["/mine/a", "/other", "/mine/b", "/last"]
+
+        entries, changes = merge_managed(current, ["/mine/a", "/mine/b"], self.mine)
+
+        assert entries == current
+        assert changes == []
+
+    def test_what_is_new_goes_behind_the_last_managed_entry(self):
+        entries, changes = merge_managed(["/mine/a", "/other"], ["/mine/a", "/mine/b"], self.mine)
+
+        assert entries == ["/mine/a", "/mine/b", "/other"]
+        assert changes == ["+/mine/b"]
+
+    def test_with_no_managed_entry_yet_the_new_ones_go_last(self):
+        entries, _ = merge_managed(["/other"], ["/mine/a"], self.mine)
+
+        assert entries == ["/other", "/mine/a"]
+
+    def test_changes_report_additions_and_prunes(self):
+        entries, changes = merge_managed(["/mine/old", "/other"], ["/mine/new"], self.mine)
+
+        assert entries == ["/mine/new", "/other"]
+        assert changes == ["+/mine/new", "-/mine/old"]
