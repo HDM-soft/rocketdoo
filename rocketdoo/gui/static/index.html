@@ -609,6 +609,8 @@ const L = {
     gitmanCreateFailed: `No se pudo crear gitman.yaml`,
     nameAndUrlRequired: `El nombre y la URL son obligatorios`,
     gitmanYamlSaved: `gitman.yaml guardado`,
+    addonsPathUpdated: `addons_path actualizado: {changes}`,
+    dockerfileGitmanManual: `El Dockerfile no instala gitman: agregale a mano el COPY de gitman.yaml y el RUN gitman install, o Reconstruir no va a instalar nada`,
     saveFailed: `Error al guardar`,
     buildCompleted: `Construcción completada`,
     buildFailed: `Error al construir`,
@@ -991,6 +993,8 @@ const L = {
     gitmanCreateFailed: `Could not create gitman.yaml`,
     nameAndUrlRequired: `Name and URL are required`,
     gitmanYamlSaved: `gitman.yaml saved`,
+    addonsPathUpdated: `addons_path updated: {changes}`,
+    dockerfileGitmanManual: `The Dockerfile does not install gitman: add the gitman.yaml COPY and the gitman install RUN by hand, or Rebuild will install nothing`,
     saveFailed: `Save failed`,
     buildCompleted: `Build completed`,
     buildFailed: `Build failed`,
@@ -1705,6 +1709,12 @@ const Modules = {
       finally { gitBusy.value = false }
     }
 
+    function reportGitmanSync(r) {
+      const changes = (r.changes || []).filter(c => c !== 'collapsed to a single line')
+      if (r.action === 'updated' && changes.length) notify(t('addonsPathUpdated', { changes: changes.join(', ') }))
+      if (r.dockerfile === 'manual') notify(t('dockerfileGitmanManual'), 'err')
+    }
+
     async function initGitman() {
       gitSaving.value = true
       try {
@@ -1713,6 +1723,7 @@ const Modules = {
           gitExists.value   = true
           gitOriginal.value = []
           notify(t('gitmanYamlCreated'))
+          reportGitmanSync(r)
         } else notify(r.error || t('gitmanCreateFailed'), 'err')
       } catch(e) { notify(e.message, 'err') }
       finally { gitSaving.value = false }
@@ -1748,6 +1759,7 @@ const Modules = {
         if (r.ok) {
           gitOriginal.value = JSON.parse(JSON.stringify(gitSources.value))
           notify(t('gitmanYamlSaved'))
+          reportGitmanSync(r)
         } else notify(r.error || t('saveFailed'), 'err')
       } catch(e) { notify(e.message,'err') }
       finally { gitSaving.value = false }

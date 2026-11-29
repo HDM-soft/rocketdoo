@@ -16,7 +16,7 @@ from rich.console import Console
 from rocketdoo import __version__
 from rocketdoo.core.addons_path import CONTAINER_ADDONS_ROOT, discover, ensure_addons_path
 from rocketdoo.core.edition_setup import add_enterprise_to_odoo_conf
-from rocketdoo.core.gitman_config import update_odoo_conf_with_gitman
+from rocketdoo.core.gitman_config import sync_odoo_conf_with_gitman
 from rocketdoo.core.models.profiles import RELEASES
 from rocketdoo.core.module_scanner import ModuleScanner
 from rocketdoo.core.project_info import get_project_info, project_exists
@@ -79,8 +79,9 @@ def prepare(admin_passwd):
         if info.odoo_edition == "Enterprise":
             add_enterprise_to_odoo_conf(odoo_conf)
 
-        if info.third_party_repos:
-            update_odoo_conf_with_gitman(odoo_conf, info.third_party_repos)
+        gitman_action, gitman_changes = sync_odoo_conf_with_gitman(odoo_conf, project_root / "gitman.yaml")
+        if gitman_action in ("skipped", "failed"):
+            console.print(f"[yellow]Could not sync gitman paths ({gitman_action}):[/yellow] {', '.join(gitman_changes)}")
 
     action, changes = ensure_addons_path(project_root)
 

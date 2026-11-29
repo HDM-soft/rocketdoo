@@ -60,17 +60,33 @@ class GitSource(BaseModel):
 
 class GitmanSave(BaseModel):
     sources: List[GitSource]
-    location: str = "external_addons"
+    location: str | None = None
 
 
 @router.post("")
 def save_gitman(body: GitmanSave):
     """Write gitman.yaml with the provided sources."""
     try:
-        from rocketdoo.core.gitman_config import generate_gitman_yaml
+        from rocketdoo.core.gitman_config import (
+            enable_gitman_in_dockerfile,
+            generate_gitman_yaml,
+            gitman_location,
+            missing_gitman_dockerfile_lines,
+            sync_odoo_conf_with_gitman,
+        )
 
+        root = Path.cwd()
         sources = [s.model_dump() for s in body.sources]
-        generate_gitman_yaml(sources=sources, output_path=_gitman_path())
-        return {"ok": True}
+        location = body.location or gitman_location(root / "gitman.yaml") or "external_addons"
+        generate_gitman_yaml(sources=sources, output_path=root / "gitman.yaml", location=location)
+        action, changes = sync_odoo_conf_with_gitman(root / "config" / "odoo.conf", root / "gitman.yaml")
+        dockerfile = enable_gitman_in_dockerfile(root / "Dockerfile")
+        return {
+            "ok": True,
+            "action": action,
+            "changes": changes,
+            "dockerfile": dockerfile,
+            "dockerfile_missing": missing_gitman_dockerfile_lines(root / "Dockerfile") if dockerfile == "manual" else [],
+        }
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=200)

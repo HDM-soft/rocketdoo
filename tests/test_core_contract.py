@@ -34,6 +34,7 @@ PURE_CORE = [
     "core/compose.py",
     "core/addons_path.py",
     "core/odoo_conf.py",
+    "core/gitman_config.py",
     "core/odoo_db.py",
     "core/project_info.py",
     "core/mailpit.py",
@@ -49,6 +50,7 @@ PURE_CORE = [
 
 NO_CWD: list[str] = [
     "core/odoo_conf.py",
+    "core/gitman_config.py",
     "core/project_info.py",
     "core/mailpit.py",
     "core/traefik.py",

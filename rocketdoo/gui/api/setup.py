@@ -152,13 +152,11 @@ def init_project(body: InitRequest):
             inject_ssh_into_dockerfile(cwd / "Dockerfile", body.ssh_key_name)
 
         if body.use_third_party_repos and body.gitman_sources:
-            from rocketdoo.core.gitman_config import generate_gitman_yaml, update_odoo_conf_with_gitman
+            from rocketdoo.core.gitman_config import generate_gitman_yaml, sync_odoo_conf_with_gitman
 
             sources = [s.model_dump() for s in body.gitman_sources]
             generate_gitman_yaml(sources=sources, output_path=cwd / "gitman.yaml")
-            conf = cwd / "config" / "odoo.conf"
-            if conf.exists():
-                update_odoo_conf_with_gitman(conf, sources)
+            sync_odoo_conf_with_gitman(cwd / "config" / "odoo.conf", cwd / "gitman.yaml")
 
         return {"ok": True, "project_name": project_name}
 
