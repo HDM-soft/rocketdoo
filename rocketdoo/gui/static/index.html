@@ -285,7 +285,7 @@ const L = {
     branch: `Rama`,
     branchRev: `Rama / Rev`,
     build: `Construir`,
-    buildingEllipsis: `Compilando…`,
+    buildHint: `Sólo construye la imagen; los contenedores en marcha siguen con la anterior`,
     cancel: `Cancelar`,
     change: `Cambiar`,
     checkPortAvailability: `Verificar disponibilidad del puerto`,
@@ -498,6 +498,8 @@ const L = {
     quickStart: `Inicio rápido`,
     rebuild: `Reconstruir`,
     rebuildDockerHint: `Reconstruye la imagen Docker tras cambios en gitman`,
+    rebuildBlockedByUpdate: `Hay una actualización de módulo en curso; reconstruir recrearía el contenedor`,
+    rebuildHint: `Construye la imagen y recrea los contenedores con ella`,
     recommendedBySender: `recomendado por quien lo envió`,
     refresh: `Recargar`,
     repositoryConfiguration: `Configuración del repositorio`,
@@ -601,6 +603,7 @@ const L = {
     moduleStatesLabel: `Estados de módulos`,
     confirmModuleUpdate: `¿Actualizar el módulo "{module}" en la base de datos "{db}"?\n\nEsto ejecuta 'odoo -u {module}', que reaplica datos XML sin noupdate="1" y puede sobrescribir registros que editaste a mano.`,
     updateReasonBusy: `Ya hay otra actualización en curso`,
+    updateReasonRebuild: `Hay una reconstrucción en curso; actualizar ahora la interrumpiría`,
     updateReasonNoDb: `No hay una base de datos seleccionada`,
     updateReasonNotInstalled: `El módulo no está instalado — ejecutar 'odoo -u' no haría nada`,
     webRestarted: `web reiniciado`,
@@ -612,8 +615,6 @@ const L = {
     addonsPathUpdated: `addons_path actualizado: {changes}`,
     dockerfileGitmanManual: `El Dockerfile no instala gitman: agregale a mano el COPY de gitman.yaml y el RUN gitman install, o Reconstruir no va a instalar nada`,
     saveFailed: `Error al guardar`,
-    buildCompleted: `Construcción completada`,
-    buildFailed: `Error al construir`,
     mailpitDisabled: `Mailpit deshabilitado`,
     mailpitEnabled: `Mailpit habilitado`,
     traefikDisabled: `Traefik deshabilitado`,
@@ -669,7 +670,7 @@ const L = {
     branch: `Branch`,
     branchRev: `Branch / Rev`,
     build: `Build`,
-    buildingEllipsis: `Building…`,
+    buildHint: `Only builds the image; running containers keep the previous one`,
     cancel: `Cancel`,
     change: `Change`,
     checkPortAvailability: `Check port availability`,
@@ -882,6 +883,8 @@ const L = {
     quickStart: `Quick Start`,
     rebuild: `Rebuild`,
     rebuildDockerHint: `Rebuild Docker image after gitman changes`,
+    rebuildBlockedByUpdate: `A module update is running; rebuilding would recreate the container`,
+    rebuildHint: `Builds the image and recreates the containers with it`,
     recommendedBySender: `recommended by sender`,
     refresh: `Refresh`,
     repositoryConfiguration: `Repository configuration`,
@@ -985,6 +988,7 @@ const L = {
     moduleStatesLabel: `Module states`,
     confirmModuleUpdate: `Update module "{module}" on database "{db}"?\n\nThis runs 'odoo -u {module}', which reapplies XML data without noupdate="1" and can overwrite records you edited by hand.`,
     updateReasonBusy: `Another update is already running`,
+    updateReasonRebuild: `A rebuild is running; updating now would interrupt it`,
     updateReasonNoDb: `No database selected`,
     updateReasonNotInstalled: `Module is not installed — 'odoo -u' on it would be a no-op`,
     webRestarted: `web restarted`,
@@ -996,8 +1000,6 @@ const L = {
     addonsPathUpdated: `addons_path updated: {changes}`,
     dockerfileGitmanManual: `The Dockerfile does not install gitman: add the gitman.yaml COPY and the gitman install RUN by hand, or Rebuild will install nothing`,
     saveFailed: `Save failed`,
-    buildCompleted: `Build completed`,
-    buildFailed: `Build failed`,
     mailpitDisabled: `Mailpit disabled`,
     mailpitEnabled: `Mailpit enabled`,
     traefikDisabled: `Traefik disabled`,
@@ -1145,6 +1147,9 @@ function statusLabel(s) {
 const proj = ref(null)
 const ctrs = ref([])
 const projBusy = ref(true)
+// The one Docker operation that recreates or execs into the web container: 'rebuild',
+// 'update' or ''. A rebuild recreates the container an update is running inside.
+const dockerOp = ref('')
 // M7: `projBusy` used to gate the whole Dashboard/Containers content behind a `v-if`, so every
 // background refresh (a row action, a project switch) unmounted `ServiceTable` — closing any
 // open log viewer and its WebSocket. `projLoaded` gates that full-page spinner instead: true
@@ -1437,12 +1442,16 @@ const Dashboard = {
     const act        = ref('')
     const termAction = ref(null)
 
+    const termLabel = a => 'docker compose ' + (a === 'rebuild' ? 'up -d --build' : a)
+
     function docker(cmd) {
       act.value      = cmd
       termAction.value = cmd
+      if (cmd === 'rebuild') dockerOp.value = 'rebuild'
     }
     function onTermDone(code) {
       act.value = ''
+      if (termAction.value === 'rebuild') dockerOp.value = ''
       if (code === 0) {
         // Auto-close terminal then refresh — order matters: clear first to avoid remount loop
         setTimeout(() => { termAction.value = null; loadProjectContext() }, 1800)
@@ -1452,6 +1461,7 @@ const Dashboard = {
       }
     }
     function closeTerminal() {
+      if (termAction.value === 'rebuild') dockerOp.value = ''
       termAction.value = null
       act.value        = ''
       loadProjectContext()
@@ -1460,7 +1470,7 @@ const Dashboard = {
     onActivated(loadProjectContext)
     return {
       proj, ctrs, odooUp,
-      busy: projBusy, loaded: projLoaded, act, termAction,
+      busy: projBusy, loaded: projLoaded, act, termAction, termLabel, dockerOp,
       load: loadProjectContext, docker, onTermDone, closeTerminal, I,
     }
   },
@@ -1534,8 +1544,11 @@ const Dashboard = {
           <button @click="docker('stop')" class="btn btn-ghost" :disabled="act!==''">
             <span v-html="act==='stop'?I.spin:I.stop" :class="act==='stop'?'spin':''"></span> {{ $t('stop') }}
           </button>
-          <button @click="docker('build')" class="btn btn-ghost" :disabled="act!==''">
+          <button @click="docker('build')" class="btn btn-ghost" :disabled="act!==''" :title="$t('buildHint')">
             <span v-html="act==='build'?I.spin:I.build" :class="act==='build'?'spin':''"></span> {{ $t('build') }}
+          </button>
+          <button @click="docker('rebuild')" class="btn btn-ghost" :disabled="act!=='' || dockerOp!==''" :title="dockerOp==='update' ? $t('rebuildBlockedByUpdate') : $t('rebuildHint')">
+            <span v-html="act==='rebuild'?I.spin:I.build" :class="act==='rebuild'?'spin':''"></span> {{ $t('rebuild') }}
           </button>
           <button @click="docker('down')" class="btn btn-danger" :disabled="act!==''">
             <span v-html="act==='down'?I.spin:I.x" :class="act==='down'?'spin':''"></span> {{ $t('down') }}
@@ -1547,7 +1560,7 @@ const Dashboard = {
 
     <!-- Terminal lives OUTSIDE v-else so busy toggling never destroys/remounts it -->
     <div v-if="termAction" style="margin-top:20px;">
-      <DockerTerminal :url="'/ws/docker/'+termAction" :label="'docker compose '+termAction" @done="onTermDone" @close="closeTerminal" />
+      <DockerTerminal :url="'/ws/docker/'+termAction" :label="termLabel(termAction)" @done="onTermDone" @close="closeTerminal" />
     </div>
   </div>`
 }
@@ -1663,10 +1676,11 @@ const Modules = {
     const updateLabel = computed(() => `odoo -u ${updating.value} -d ${db.value}`)
 
     function canUpdate(m) {
-      return !!db.value && stateOf(m) === 'installed' && !updating.value
+      return !!db.value && stateOf(m) === 'installed' && !updating.value && dockerOp.value !== 'rebuild'
     }
     function updateReason(m) {
       if (updating.value) return t('updateReasonBusy')
+      if (dockerOp.value === 'rebuild') return t('updateReasonRebuild')
       if (!db.value) return t('updateReasonNoDb')
       if (stateOf(m) !== 'installed') return t('updateReasonNotInstalled')
       return ''
@@ -1692,7 +1706,16 @@ const Modules = {
     const gitExists   = ref(false)
     const gitBusy     = ref(false)
     const gitSaving   = ref(false)
-    const rebuildBusy = ref(false)
+    const rebuilding  = ref(false)
+    const rebuildOpen = ref(false)
+    watch(updating, v => {
+      if (v) dockerOp.value = 'update'
+      else if (dockerOp.value === 'update') dockerOp.value = ''
+    })
+    watch(rebuilding, v => {
+      if (v) dockerOp.value = 'rebuild'
+      else if (dockerOp.value === 'rebuild') dockerOp.value = ''
+    })
     const gitForm     = ref(null)
     const gitDirty    = computed(() =>
       JSON.stringify(gitSources.value) !== JSON.stringify(gitOriginal.value)
@@ -1764,13 +1787,10 @@ const Modules = {
       } catch(e) { notify(e.message,'err') }
       finally { gitSaving.value = false }
     }
-    async function rebuildDocker() {
-      rebuildBusy.value = true
-      try {
-        const r = await api.post('/docker/build')
-        r.ok ? notify(t('buildCompleted')) : notify(r.stderr || t('buildFailed'),'err')
-      } catch(e) { notify(e.message,'err') }
-      finally { rebuildBusy.value = false; loadProjectContext() }
+    function onRebuildClosed() {
+      rebuilding.value = false
+      rebuildOpen.value = false
+      loadProjectContext()
     }
 
     watch(all, load)
@@ -1779,9 +1799,9 @@ const Modules = {
       mods, busy, all, q, filtered, load,
       dbs, dbError, db, stateOf, stateBadgeClass,
       updating, updateUrl, updateLabel, canUpdate, updateReason, startUpdate, onUpdateDone,
-      gitSources, gitExists, gitBusy, gitSaving, rebuildBusy, gitForm, gitDirty,
+      gitSources, gitExists, gitBusy, gitSaving, rebuilding, rebuildOpen, dockerOp, gitForm, gitDirty,
       addGitRepo, editGitRepo, deleteGitRepo, autoName, confirmGitForm,
-      saveGitman, rebuildDocker, initGitman, I
+      saveGitman, onRebuildClosed, initGitman, I
     }
   },
   template: `
@@ -1869,9 +1889,9 @@ const Modules = {
             <span v-html="gitSaving?I.spin:I.check" :class="gitSaving?'spin':''"></span>
             {{ gitSaving ? $t('savingEllipsis') : $t('saveChanges') }}
           </button>
-          <button v-if="gitExists" @click="rebuildDocker" class="btn btn-ghost btn-sm" :disabled="rebuildBusy" :title="$t('rebuildDockerHint')">
-            <span v-html="rebuildBusy?I.spin:I.build" :class="rebuildBusy?'spin':''"></span>
-            {{ rebuildBusy ? $t('buildingEllipsis') : $t('rebuild') }}
+          <button v-if="gitExists" @click="rebuilding=true; rebuildOpen=true" class="btn btn-ghost btn-sm" :disabled="rebuildOpen || dockerOp!==''" :title="dockerOp==='update' ? $t('rebuildBlockedByUpdate') : $t('rebuildDockerHint')">
+            <span v-html="rebuilding?I.spin:I.build" :class="rebuilding?'spin':''"></span>
+            {{ $t('rebuild') }}
           </button>
           <button v-if="gitExists" @click="addGitRepo" class="btn btn-ghost btn-sm" :disabled="gitForm!==null">
             <span v-html="I.plus"></span> {{ $t('addRepo') }}
@@ -1955,6 +1975,9 @@ const Modules = {
           </table>
         </div>
       </template>
+      <div v-if="rebuildOpen" style="margin-top:14px;">
+        <DockerTerminal url="/ws/docker/rebuild" label="docker compose up -d --build" @done="rebuilding=false" @close="onRebuildClosed" />
+      </div>
     </div>
   </div>`
 }
