@@ -35,11 +35,6 @@ def docker_stop():
     return run_compose_result("stop")
 
 
-@router.post("/build")
-def docker_build():
-    return run_compose_result("build", timeout=300)
-
-
 class ServiceAction(BaseModel):
     service: str
 

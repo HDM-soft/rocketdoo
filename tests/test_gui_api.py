@@ -12,6 +12,7 @@ missing helper is not.
 
 import ast
 import asyncio
+import os
 import re
 import socket
 import subprocess
@@ -305,7 +306,6 @@ class TestDockerOpsEndpoints:
         ("/api/docker/down", None, ["docker", "compose", "down"], 60),
         ("/api/docker/restart", None, ["docker", "compose", "restart"], 60),
         ("/api/docker/stop", None, ["docker", "compose", "stop"], 60),
-        ("/api/docker/build", None, ["docker", "compose", "build"], 300),
         (
             "/api/docker/service/start",
             {"service": "web"},
@@ -372,6 +372,17 @@ class TestDockerOpsEndpoints:
         assert response.json() == {"ok": False, "stdout": "", "stderr": expected_stderr}
 
 
+def _project_with_nested_addon(project_dir):
+    mod = project_dir / "addons" / "oca" / "mod"
+    mod.mkdir(parents=True)
+    (mod / "__manifest__.py").write_text("{'name': 'x', 'installable': True}\n")
+    config_dir = project_dir / "config"
+    config_dir.mkdir()
+    conf = config_dir / "odoo.conf"
+    conf.write_text("[options]\naddons_path = /usr/lib/python3/dist-packages/odoo/extra-addons\n")
+    return conf
+
+
 class TestDockerActionWebSocket:
     """Regression coverage for `/ws/docker/{action}` after extracting
     `_stream_process` (CA13): an unknown action must still error out without
@@ -382,6 +393,161 @@ class TestDockerActionWebSocket:
         with client.websocket_connect("/ws/docker/nope") as ws:
             assert ws.receive_text() == "[error] Unknown action: nope"
             assert ws.receive_text() == "\x00exit:1"
+
+    @staticmethod
+    def _spawned(monkeypatch):
+        calls = []
+
+        class _Empty:
+            async def readline(self):
+                return b""
+
+        class _Proc:
+            stdout = _Empty()
+            returncode = 0
+
+            async def wait(self):
+                return 0
+
+        async def _fake(*args, **kwargs):
+            calls.append((list(args), (Path.cwd() / "config" / "odoo.conf").read_text()))
+            return _Proc()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake)
+        return calls
+
+    def test_rebuild_runs_up_with_build(self, client, project_dir, monkeypatch):
+        _project_with_nested_addon(project_dir)
+        calls = self._spawned(monkeypatch)
+
+        with client.websocket_connect("/ws/docker/rebuild") as ws:
+            while not ws.receive_text().startswith("\x00exit:"):
+                pass
+
+        assert [argv for argv, _ in calls] == [["docker", "compose", "up", "-d", "--build"]]
+
+    @pytest.mark.parametrize("action", ["up", "restart", "rebuild"])
+    def test_actions_that_start_odoo_sync_addons_path_before_launching(self, client, project_dir, monkeypatch, action):
+        from rocketdoo.core.addons_path import CONTAINER_ADDONS_ROOT
+
+        _project_with_nested_addon(project_dir)
+        calls = self._spawned(monkeypatch)
+
+        with client.websocket_connect(f"/ws/docker/{action}") as ws:
+            assert ws.receive_text() == f"[rkd] addons_path updated: +{CONTAINER_ADDONS_ROOT}/oca"
+            assert ws.receive_text().startswith("\x00exit:")
+
+        assert f"{CONTAINER_ADDONS_ROOT}/oca" in calls[0][1]
+
+    @pytest.mark.parametrize("action", ["build", "down"])
+    def test_actions_that_do_not_start_odoo_leave_the_conf_alone(self, client, project_dir, monkeypatch, action):
+        _project_with_nested_addon(project_dir)
+        conf = project_dir / "config" / "odoo.conf"
+        before = conf.read_text()
+        self._spawned(monkeypatch)
+
+        with client.websocket_connect(f"/ws/docker/{action}") as ws:
+            assert ws.receive_text().startswith("\x00exit:")
+
+        assert conf.read_text() == before
+
+    @pytest.mark.parametrize("make_unreadable", ["latin1", "mode000"])
+    @pytest.mark.parametrize("action", ["up", "rebuild"])
+    def test_an_unreadable_conf_warns_and_still_launches(self, client, project_dir, monkeypatch, action, make_unreadable):
+        conf = _project_with_nested_addon(project_dir)
+        if make_unreadable == "latin1":
+            conf.write_bytes("[options]\n; configuraci\xf3n\naddons_path = /x\n".encode("latin-1"))
+        else:
+            if os.geteuid() == 0:
+                pytest.skip("root reads mode 000 files")
+            conf.chmod(0)
+        launched = []
+
+        class _Empty:
+            async def readline(self):
+                return b""
+
+        class _Proc:
+            stdout = _Empty()
+            returncode = 0
+
+            async def wait(self):
+                return 0
+
+        async def _fake(*args, **kwargs):
+            launched.append(list(args))
+            return _Proc()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake)
+
+        try:
+            with client.websocket_connect(f"/ws/docker/{action}") as ws:
+                assert ws.receive_text().startswith("[rkd] could not update addons_path: ")
+                assert ws.receive_text().startswith("\x00exit:")
+        finally:
+            conf.chmod(0o644)
+
+        assert len(launched) == 1
+
+    def test_compose_runs_in_the_directory_the_sync_used(self, client, project_dir, monkeypatch):
+        _project_with_nested_addon(project_dir)
+        seen = []
+
+        class _Empty:
+            async def readline(self):
+                return b""
+
+        class _Proc:
+            stdout = _Empty()
+            returncode = 0
+
+            async def wait(self):
+                return 0
+
+        async def _fake(*args, **kwargs):
+            seen.append(kwargs.get("cwd"))
+            return _Proc()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake)
+
+        with client.websocket_connect("/ws/docker/up") as ws:
+            while not ws.receive_text().startswith("\x00exit:"):
+                pass
+
+        assert seen == [Path.cwd()]
+
+    @pytest.mark.parametrize(
+        ("gui_action", "cli_args"),
+        [
+            ("up", ["up"]),
+            ("restart", ["restart"]),
+            ("rebuild", ["build", "--rebuild"]),
+            ("build", ["build"]),
+            ("down", ["down"]),
+            ("stop", ["stop"]),
+        ],
+    )
+    def test_the_gui_syncs_for_exactly_the_commands_the_cli_does(self, client, project_dir, monkeypatch, gui_action, cli_args):
+        from rocketdoo import docker_cli
+
+        conf = _project_with_nested_addon(project_dir)
+        before = conf.read_text()
+        self._spawned(monkeypatch)
+        with client.websocket_connect(f"/ws/docker/{gui_action}") as ws:
+            while not ws.receive_text().startswith("\x00exit:"):
+                pass
+        gui_synced = conf.read_text() != before
+
+        conf.write_text(before)
+        monkeypatch.setattr(docker_cli, "ensure_docker_installed", lambda: None)
+        monkeypatch.setattr(docker_cli, "run_compose", lambda *a, **k: 0)
+        monkeypatch.setattr(docker_cli.subprocess, "run", lambda cmd, *a, **k: subprocess.CompletedProcess(cmd, 0))
+        CliRunner().invoke(docker_cli.docker, cli_args) if cli_args[0] != "build" else CliRunner().invoke(
+            docker_cli.build, cli_args[1:]
+        )
+        cli_synced = conf.read_text() != before
+
+        assert gui_synced == cli_synced
 
 
 class TestOdooUpdateWebSocket:
@@ -406,12 +572,7 @@ class TestOdooUpdateWebSocket:
         """RF2: addons_path is synced even when module/db turn out invalid."""
         from rocketdoo.core.addons_path import CONTAINER_ADDONS_ROOT
 
-        mod = project_dir / "addons" / "oca" / "mod"
-        mod.mkdir(parents=True)
-        (mod / "__manifest__.py").write_text("{'name': 'x', 'installable': True}\n")
-        config_dir = project_dir / "config"
-        config_dir.mkdir()
-        (config_dir / "odoo.conf").write_text("[options]\naddons_path = /usr/lib/python3/dist-packages/odoo/extra-addons\n")
+        _project_with_nested_addon(project_dir)
 
         with client.websocket_connect("/ws/odoo/update?module=x&db=y") as ws:
             assert ws.receive_text() == f"[rkd] addons_path updated: +{CONTAINER_ADDONS_ROOT}/oca"
@@ -564,6 +725,65 @@ class TestTheGitmanEditorSurvivesTheUsersYaml:
 
         assert saved.status_code == 200, saved.text
         assert saved.json().get("ok") is True
+
+
+class TestSavingGitmanSyncsTheProject:
+    ODOO = "/usr/lib/python3/dist-packages/odoo"
+
+    def _save(self, client, *names):
+        sources = [{"name": n, "repo": f"https://github.com/OCA/{n}.git", "rev": "18.0"} for n in names]
+        return client.post("/api/gitman", json={"sources": sources}).json()
+
+    def _addons_path(self, project_dir):
+        from rocketdoo.core.odoo_conf import read_addons_path
+
+        return read_addons_path(project_dir / "config" / "odoo.conf")
+
+    def _project(self, project_dir):
+        (project_dir / "config").mkdir()
+        (project_dir / "config" / "odoo.conf").write_text(f"[options]\naddons_path = {self.ODOO}/addons\n")
+
+    def test_a_saved_source_reaches_the_addons_path_and_a_removed_one_leaves(self, client, project_dir):
+        self._project(project_dir)
+
+        body = self._save(client, "web", "sale")
+        assert f"{self.ODOO}/external_addons/web" in self._addons_path(project_dir)
+        assert body["action"] == "updated"
+        assert f"+{self.ODOO}/external_addons/web" in body["changes"]
+
+        self._save(client, "sale")
+        paths = self._addons_path(project_dir)
+        assert f"{self.ODOO}/external_addons/web" not in paths
+        assert f"{self.ODOO}/external_addons/sale" in paths
+
+    def test_the_users_location_survives_a_save(self, client, project_dir):
+        self._project(project_dir)
+        (project_dir / "gitman.yaml").write_text("location: oca_addons\nsources: []\n")
+
+        self._save(client, "web")
+
+        assert f"{self.ODOO}/oca_addons/web" in self._addons_path(project_dir)
+        assert "location: oca_addons" in (project_dir / "gitman.yaml").read_text()
+
+    def test_an_explicit_location_is_written(self, client, project_dir):
+        self._project(project_dir)
+        client.post("/api/gitman", json={"sources": [], "location": "oca_addons"})
+
+        assert "location: oca_addons" in (project_dir / "gitman.yaml").read_text()
+
+    def test_the_response_reports_the_dockerfile(self, client, project_dir):
+        self._project(project_dir)
+        (project_dir / "Dockerfile").write_text(f"#COPY ./gitman.yaml {self.ODOO}/\n#RUN gitman install -r {self.ODOO}/\n")
+
+        assert self._save(client, "web")["dockerfile"] == "patched"
+
+    def test_a_missing_conf_and_dockerfile_do_not_fail_the_save(self, client, project_dir):
+        body = self._save(client, "web")
+
+        assert body["ok"] is True
+        assert body["action"] == "missing"
+        assert body["dockerfile"] == "manual"
+        assert len(body["dockerfile_missing"]) == 2
 
 
 class TestTheGuiDoesNotWriteCredentialsOutsideAProject:

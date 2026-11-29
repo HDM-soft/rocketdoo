@@ -130,6 +130,29 @@ class TestEnsureAddonsPathMissingConf:
         assert not (tmp_path / "config" / "odoo.conf").exists()
 
 
+class TestEnsureAddonsPathUnreadableConf:
+    def test_a_conf_that_is_not_utf8_fails_instead_of_raising(self, tmp_path):
+        conf = _write_conf(tmp_path)
+        conf.write_bytes("[options]\n; configuraci\xf3n\naddons_path = /x\n".encode("latin-1"))
+
+        action, changes = ensure_addons_path(tmp_path)
+
+        assert action == "failed"
+        assert changes
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root reads mode 000 files")
+    def test_a_conf_that_cannot_be_read_fails_instead_of_raising(self, tmp_path):
+        conf = _write_conf(tmp_path)
+        conf.chmod(0)
+        try:
+            action, changes = ensure_addons_path(tmp_path)
+        finally:
+            conf.chmod(0o644)
+
+        assert action == "failed"
+        assert changes
+
+
 class TestEnsureAddonsPathOk:
     def test_root_only_conf_with_no_addons_is_already_ok(self, tmp_path):
         _write_conf(tmp_path)
