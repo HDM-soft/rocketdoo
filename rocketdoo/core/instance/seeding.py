@@ -12,11 +12,13 @@ from pathlib import Path
 
 from rich.console import Console
 
-from rocketdoo.cli_output import console_progress
+from rocketdoo.cli_output import console_progress, print_checks
 from rocketdoo.core.odoo_db import db_container, dump_database, dump_filestore
 from rocketdoo.core.project_info import read_docker_compose
 
-from .db_seed import DUMP_FILE, FILESTORE_FILE, RESTORE_WARNING, parse_state
+from . import preflight
+from .db_import import export_script, facts_script, inspect_file, parse_filestore, stage_file
+from .db_seed import DUMP_FILE, FILESTORE_FILE, IGNORED_STATEMENTS, RESTORE_WARNING, parse_state
 
 RunScript = Callable[[str, int], tuple[int, str, str]]
 
@@ -29,8 +31,11 @@ def seed_dir(env: str) -> str:
     return f"/var/tmp/rkd-seed-{env}"
 
 
-def _warning(detail: str, hint: str) -> dict:
-    return {"name": "seed restore", "level": "warn", "ok": False, "detail": detail, "hint": hint}
+_PRIVATE_COPY = ["--chmod=D700,F600"]
+
+
+def _warning(name: str, detail: str, hint: str) -> dict:
+    return {"name": name, "level": "warn", "ok": False, "detail": detail, "hint": hint}
 
 
 def seed(
@@ -43,7 +48,7 @@ def seed(
     restore_script: Callable[[bool], str],
     run: RunScript,
     ssh: Callable[[str], bool],
-    rsync: Callable[[str, str], bool],
+    rsync: Callable[[str, str, list[str]], bool],
     console: Console,
     before_restore: str = "",
 ) -> tuple[bool, list[dict]]:
@@ -94,7 +99,7 @@ def seed(
                 return False, []
             has_filestore = tarball.is_file() and tarball.stat().st_size > 0
             console.print("[dim]  Transferring the dump to the server...[/dim]")
-            if not rsync(f"{tmp}/", f"{remote_dir}/"):
+            if not rsync(f"{tmp}/", f"{remote_dir}/", _PRIVATE_COPY):
                 console.print("[red]✗ Failed to transfer the dump[/red]")
                 return False, []
 
@@ -111,9 +116,114 @@ def seed(
     if RESTORE_WARNING in err:
         return True, [
             _warning(
+                "seed restore",
                 f"pg_restore reported errors restoring '{source_db}' as '{db_name}' and ignored some statements",
                 "Usually roles and ACLs that --no-owner/--no-acl skip, but it can also be lost data: read the "
                 "pg_restore output above and compare the instance with the local database.",
             )
         ]
     return True, []
+
+
+def _describe_import(dest: dict, source: dict | None, file: Path | None, console: Console) -> None:
+    origin = f"{source['env']} ({source['db_name']})" if source else str(file)
+    console.print(f"[bold]Dry-run:[/bold] would import {origin} into {dest['env']} ({dest['db_name']})")
+    console.print(f"  - stop Odoo on {dest['env']}, replace its database and filestore, start Odoo again")
+    if dest["env"] == "stage":
+        console.print("  - neutralize it: crons, outgoing and incoming mail and payment providers off")
+    console.print("  - regenerate database.uuid, archive the Mailpit mail server, clear the compiled web assets")
+    console.print("[dim]  Nothing was changed.[/dim]")
+
+
+def run_import(
+    *,
+    env: str,
+    dest: dict,
+    source: dict | None,
+    file: Path | None,
+    dry_run: bool,
+    auth: dict,
+    vps: dict,
+    domain: str,
+    restore_script: Callable[..., str],
+    run: RunScript,
+    ssh: Callable[[str], bool],
+    rsync: Callable[[str, str, list[str]], bool],
+    verify: Callable[[], bool],
+    console: Console,
+) -> tuple[bool, list[dict]]:
+    """Replace the database of `dest` with another environment's or a file's.
+
+    Returns (ok, checks): the pre-flight checks plus the warnings the restore
+    raised. Odoo is stopped and started again by the restore script itself.
+    """
+    file_facts = inspect_file(file) if file else None
+    checks = preflight.import_run(
+        auth, vps, dest=dest, source=source, file_facts=file_facts, script=facts_script(dest, source)
+    )
+    print_checks(console, checks)
+    if preflight.blocking(checks):
+        return False, checks
+    if dry_run:
+        _describe_import(dest, source, file, console)
+        return True, checks
+
+    remote_dir = seed_dir(env)
+    warnings: list[dict] = []
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            if file:
+                dump_format, has_filestore = stage_file(file, Path(tmp), dest["db_name"])
+                console.print("[dim]  Transferring the file to the server...[/dim]")
+                if not rsync(f"{tmp}/", f"{remote_dir}/", ["--copy-links", *_PRIVATE_COPY]):
+                    console.print("[red]✗ Failed to transfer the file[/red]")
+                    return False, checks
+                source_db, mark = dest["db_name"], file.name
+            else:
+                rc, out, err = run(export_script(source, remote_dir), _RESTORE_TIMEOUT)
+                if rc != 0:
+                    console.print(err, markup=False, end="")
+                    console.print(f"[red]✗ Could not export {source['env']}[/red]")
+                    return False, checks
+                has_filestore = bool(parse_filestore(out))
+                dump_format, source_db, mark = "custom", source["db_name"], source["env"]
+        if not has_filestore:
+            warnings.append(
+                _warning(
+                    "import filestore",
+                    "the import carries no filestore: attachments will be missing",
+                    "Check that the source database has a filestore, or that the zip has a filestore/ directory.",
+                )
+            )
+        script = restore_script(
+            remote_dir,
+            env=env,
+            source_db=source_db,
+            db_name=dest["db_name"],
+            db_user=dest["db_user"],
+            domain=domain,
+            has_filestore=has_filestore,
+            replace=True,
+            dump_format=dump_format,
+            mark=mark,
+        )
+        rc, out, err = run(script, _RESTORE_TIMEOUT)
+    finally:
+        ssh(f"rm -rf {shlex.quote(remote_dir)}")
+    if out:
+        console.print(out, markup=False, end="")
+    if err:
+        console.print(err, markup=False, end="")
+    if rc != 0:
+        console.print("[red]✗ The restore failed[/red]")
+        return False, [*checks, *warnings]
+    if IGNORED_STATEMENTS in err:
+        warnings.append(
+            _warning(
+                "import restore",
+                f"the restore of '{dest['db_name']}' reported errors and ignored some statements",
+                "Usually roles and ACLs that are skipped, but it can also be lost data: read the output above "
+                "and compare the instance with the source.",
+            )
+        )
+    return verify(), [*checks, *warnings]

@@ -21,14 +21,19 @@ import shlex
 from .config_manager import invalid_identifiers
 
 DUMP_FILE = "db.dump"
+SQL_FILE = "db.sql"
+RESTORE_ERRORS = "restore.err"
 FILESTORE_FILE = "filestore.tar.gz"
 FILESTORE_ROOT = "/var/lib/odoo/filestore"
 SEEDED_MARK = "rkd.seeded_from"
-RESTORE_WARNING = "warning: pg_restore ignored some statements"
+IGNORED_STATEMENTS = "ignored some statements"
+RESTORE_WARNING = f"warning: pg_restore {IGNORED_STATEMENTS}"
+PLAIN_RESTORE_WARNING = f"warning: psql {IGNORED_STATEMENTS}"
 STATE_PREFIX = "rkd_seed_state="
 
 _SQL_HEREDOC = "RKD_SQL_EOF"
 _ENVIRONMENTS = ("stage", "prod")
+_DUMP_FORMATS = ("custom", "plain")
 
 _MAILPIT_NAME = "Mailpit (rkd)"
 _MAILPIT_HOST = "mailpit"
@@ -57,6 +62,13 @@ def neutralize_sql(env: str, source_db: str, domain: str = "") -> str:
     - `web.base.url` is set to the domain and `web.base.url.freeze` is
       dropped, so Odoo does not keep building links to localhost.
 
+    Two more steps keep the import repeatable and the assets honest:
+
+    - the idempotence mark is deleted before it is inserted, so a database
+      that already carries it (a re-import) is replaced instead of failing;
+    - the compiled web assets are deleted, because the database lands on a
+      server with other code and Odoo regenerates the bundles on first request.
+
     Everything runs in one transaction together with the idempotence mark.
     """
     if env not in _ENVIRONMENTS:
@@ -69,6 +81,7 @@ def neutralize_sql(env: str, source_db: str, domain: str = "") -> str:
         "UPDATE ir_mail_server SET active = false, write_date = now() "
         f"WHERE name = {_literal(_MAILPIT_NAME)} AND smtp_host = {_literal(_MAILPIT_HOST)};",
         "DELETE FROM ir_config_parameter WHERE key = 'web.base.url.freeze';",
+        "DELETE FROM ir_attachment WHERE url LIKE '/web/assets/%';",
     ]
     if domain:
         statements.append(
@@ -92,6 +105,7 @@ def neutralize_sql(env: str, source_db: str, domain: str = "") -> str:
             "  DELETE FROM ir_config_parameter WHERE key = 'database.enterprise_code';\n"
             "END $rkd$;"
         )
+    statements.append(f"DELETE FROM ir_config_parameter WHERE key = {_literal(SEEDED_MARK)};")
     statements.append(
         "INSERT INTO ir_config_parameter (key, value, create_date, write_date) "
         f"VALUES ({_literal(SEEDED_MARK)}, {_literal(source_db)}, now(), now());"
@@ -128,14 +142,21 @@ def _script(
     db_user: str,
     domain: str,
     has_filestore: bool,
+    replace: bool = False,
+    dump_format: str = "custom",
+    mark: str = "",
 ) -> str:
+    if dump_format not in _DUMP_FORMATS:
+        raise ValueError(f"unknown dump format {dump_format!r}: expected one of {_DUMP_FORMATS}")
     bad = invalid_identifiers(db_name, db_user)
     if bad:
         raise ValueError(f"not valid PostgreSQL identifiers: {', '.join(bad)}")
-    sql = neutralize_sql(env, source_db, domain)
+    sql = neutralize_sql(env, mark or source_db, domain)
 
     db, user = shlex.quote(db_name), shlex.quote(db_user)
     dump = shlex.quote(f"{seed_dir}/{DUMP_FILE}")
+    sql_file = shlex.quote(f"{seed_dir}/{SQL_FILE}")
+    errors = shlex.quote(f"{seed_dir}/{RESTORE_ERRORS}")
     tarball = shlex.quote(f"{seed_dir}/{FILESTORE_FILE}")
     psql = f"{prefix} psql{auth}"
     in_db = f"{psql} -d {db} -tAc"
@@ -148,34 +169,52 @@ def _script(
         "set -e",
         prologue,
         f'fail() {{ {drop} || true; exit "$1"; }}',
-        f"exists=$({psql} -d postgres -tAc {shlex.quote(f'SELECT 1 FROM pg_database WHERE datname = {_literal(db_name)}')})",
-        'if [ -n "$exists" ]; then',
-        f'  if [ -n "$({in_db} {shlex.quote(marked)} 2>/dev/null)" ]; then',
-        '    echo "database already seeded: left alone"',
-        "    exit 0",
-        "  fi",
-        f'  if [ -n "$({in_db} {shlex.quote(initialised)} 2>/dev/null)" ]; then',
-        '    echo "database exists, is initialised and was not seeded: refusing to overwrite it" >&2',
-        "    exit 3",
-        "  fi",
-        f"  {drop}",
-        "fi",
     ]
+    if replace:
+        lines.append(drop)
+    else:
+        lines += [
+            f"exists=$({psql} -d postgres -tAc {shlex.quote(f'SELECT 1 FROM pg_database WHERE datname = {_literal(db_name)}')})",
+            'if [ -n "$exists" ]; then',
+            f'  if [ -n "$({in_db} {shlex.quote(marked)} 2>/dev/null)" ]; then',
+            '    echo "database already seeded: left alone"',
+            "    exit 0",
+            "  fi",
+            f'  if [ -n "$({in_db} {shlex.quote(initialised)} 2>/dev/null)" ]; then',
+            '    echo "database exists, is initialised and was not seeded: refusing to overwrite it" >&2',
+            "    exit 3",
+            "  fi",
+            f"  {drop}",
+            "fi",
+        ]
     if has_filestore:
         lines.append(f"{filestore_runner} {shlex.quote(_filestore_snippet(source_db, db_name))} < {tarball}")
+    lines.append(f"{prefix} createdb{auth} -E UTF8 -T template0 --lc-collate=C -O {user} {db}")
+    if dump_format == "plain":
+        lines += [
+            "set +e",
+            f"{psql} -d {db} -q -c {shlex.quote(f'SET ROLE {db_user}')} -f - < {sql_file} > /dev/null 2> {errors}",
+            "rc=$?",
+            "set -e",
+            f"cat {errors} >&2",
+            'if [ "$rc" -ne 0 ]; then echo "psql failed" >&2; fail "$rc"; fi',
+            f"if grep -q 'ERROR:' {errors}; then echo \"{PLAIN_RESTORE_WARNING}\" >&2; fi",
+        ]
+    else:
+        lines += [
+            # Exit 1 is "restored, some statements ignored" -- usually the roles and
+            # ACLs --no-owner/--no-acl already skip -- so it is a warning and not a
+            # failure, but never silent: it can also hide real data loss. Above 1
+            # nothing usable was restored, and the database is dropped so a rerun
+            # starts clean.
+            "set +e",
+            f"{prefix} pg_restore{auth} -d {db} --no-owner --no-acl --role={user} < {dump}",
+            "rc=$?",
+            "set -e",
+            'if [ "$rc" -gt 1 ]; then echo "pg_restore failed" >&2; fail "$rc"; fi',
+            f'if [ "$rc" -eq 1 ]; then echo "{RESTORE_WARNING}" >&2; fi',
+        ]
     lines += [
-        f"{prefix} createdb{auth} -E UTF8 -T template0 --lc-collate=C -O {user} {db}",
-        # Exit 1 is "restored, some statements ignored" -- usually the roles and
-        # ACLs --no-owner/--no-acl already skip -- so it is a warning and not a
-        # failure, but never silent: it can also hide real data loss. Above 1
-        # nothing usable was restored, and the database is dropped so a rerun
-        # starts clean instead of tripping the guard above.
-        "set +e",
-        f"{prefix} pg_restore{auth} -d {db} --no-owner --no-acl --role={user} < {dump}",
-        "rc=$?",
-        "set -e",
-        'if [ "$rc" -gt 1 ]; then echo "pg_restore failed" >&2; fail "$rc"; fi',
-        f'if [ "$rc" -eq 1 ]; then echo "{RESTORE_WARNING}" >&2; fi',
         f"{psql} -d {db} -v ON_ERROR_STOP=1 -1 -q -f - <<'{_SQL_HEREDOC}' || fail 1",
         sql.rstrip("\n"),
         _SQL_HEREDOC,
@@ -241,6 +280,29 @@ def native_state_script(*, db_name: str) -> str:
     return _state_script(prefix="sudo -u postgres", auth="", prologue=":", db_name=db_name)
 
 
+_EXIT_ON_SIGNAL = "trap 'exit 129' HUP INT TERM"
+
+
+def _docker_prologue(compose_dir: str, replace: bool) -> str:
+    cd = f"cd {shlex.quote(compose_dir)}"
+    if not replace:
+        return cd
+    return "\n".join(
+        [
+            cd,
+            "trap 'docker compose up -d web </dev/null >/dev/null 2>&1' EXIT",
+            _EXIT_ON_SIGNAL,
+            "docker compose stop web </dev/null",
+        ]
+    )
+
+
+def _native_prologue(replace: bool) -> str:
+    if not replace:
+        return ":"
+    return "\n".join(["trap 'sudo systemctl start odoo >/dev/null 2>&1' EXIT", _EXIT_ON_SIGNAL, "sudo systemctl stop odoo"])
+
+
 def docker_restore_script(
     compose_dir: str,
     seed_dir: str,
@@ -251,13 +313,16 @@ def docker_restore_script(
     db_user: str,
     domain: str = "",
     has_filestore: bool = True,
+    replace: bool = False,
+    dump_format: str = "custom",
+    mark: str = "",
 ) -> str:
     """Restore the seed into the `db` service of the compose at `compose_dir`."""
     return _script(
         prefix="docker compose exec -T db",
         auth=f" -U {shlex.quote(db_user)}",
         filestore_runner="docker compose run --rm -T --no-deps -l traefik.enable=false --entrypoint sh web -c",
-        prologue=f"cd {shlex.quote(compose_dir)}",
+        prologue=_docker_prologue(compose_dir, replace),
         seed_dir=seed_dir,
         env=env,
         source_db=source_db,
@@ -265,6 +330,9 @@ def docker_restore_script(
         db_user=db_user,
         domain=domain,
         has_filestore=has_filestore,
+        replace=replace,
+        dump_format=dump_format,
+        mark=mark,
     )
 
 
@@ -277,13 +345,16 @@ def native_restore_script(
     db_user: str,
     domain: str = "",
     has_filestore: bool = True,
+    replace: bool = False,
+    dump_format: str = "custom",
+    mark: str = "",
 ) -> str:
     """Restore the seed into the system PostgreSQL, as the `postgres` user."""
     return _script(
         prefix="sudo -u postgres",
         auth="",
         filestore_runner="sudo -u odoo sh -c",
-        prologue=":",
+        prologue=_native_prologue(replace),
         seed_dir=seed_dir,
         env=env,
         source_db=source_db,
@@ -291,4 +362,7 @@ def native_restore_script(
         db_user=db_user,
         domain=domain,
         has_filestore=has_filestore,
+        replace=replace,
+        dump_format=dump_format,
+        mark=mark,
     )
