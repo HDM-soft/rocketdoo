@@ -994,3 +994,153 @@ class TestNativeHostClash:
         blocking = preflight.blocking(preflight.evaluate(cfg, facts, env="prod"))
 
         assert "native host" in [c["name"] for c in blocking]
+
+
+def _endpoint(env="stage", type="docker", host=("vps.example.com", 22), odoo_version="17.0", **overrides):
+    return {
+        "env": env,
+        "type": type,
+        "db_user": f"odoo_{env}",
+        "db_name": f"odoo_{env}",
+        "dir": f"/opt/odoo-{env}/{env}" if type == "docker" else "",
+        "host": host,
+        "odoo_version": odoo_version,
+        **overrides,
+    }
+
+
+def _import_remote(**overrides):
+    return {
+        "reachable": "yes",
+        "free_tmp_kb": str(100 * GIB),
+        "free_data_kb": str(100 * GIB),
+        "dest_ready": "yes",
+        "dest_pg_num": "160000",
+        "source_exists": "1",
+        "source_db_bytes": str(GIB * 1024),
+        "source_pg_num": "160000",
+        "source_filestore_kb": "0",
+        **overrides,
+    }
+
+
+def _import(dest=None, source="default", file_facts=None, remote="default"):
+    source = _endpoint("prod") if source == "default" else source
+    remote = _import_remote() if remote == "default" else remote
+    return _by_name(preflight.import_checks(dest or _endpoint(), source, file_facts, remote))
+
+
+class TestImportChecks:
+    def test_a_green_import_passes_everything(self):
+        checks = preflight.import_checks(_endpoint(), _endpoint("prod"), None, _import_remote())
+        assert preflight.blocking(checks) == []
+        assert all(c["level"] == "block" for c in checks)
+
+    def test_different_hosts_block(self):
+        assert _import(source=_endpoint("prod", host=("other", 22)), remote=None)["same host"]["ok"] is False
+        assert _import(remote=None)["same host"]["ok"] is True
+
+    def test_two_native_environments_on_one_host_block_but_docker_with_native_does_not(self):
+        native = _import(_endpoint(type="native"), _endpoint("prod", type="native"), remote=None)
+        mixed = _import(_endpoint(), _endpoint("prod", type="native"), remote=None)
+        assert native["native pair"]["ok"] is False
+        assert mixed["native pair"]["ok"] is True
+
+    def test_the_native_pair_is_not_asked_across_hosts(self):
+        assert "native pair" not in _import(
+            _endpoint(type="native"), _endpoint("prod", type="native", host=("o", 22)), remote=None
+        )
+
+    def test_a_different_odoo_series_blocks(self):
+        assert _import(source=_endpoint("prod", odoo_version="18.0"), remote=None)["odoo version"]["ok"] is False
+        assert _import(source=_endpoint("prod", odoo_version="17"), remote=None)["odoo version"]["ok"] is True
+
+    def test_the_series_of_a_file_is_compared_too(self):
+        assert (
+            _import(source=None, file_facts={"error": "", "odoo_version": "16.0"}, remote=None)["odoo version"]["ok"] is False
+        )
+        assert (
+            _import(source=None, file_facts={"error": "", "odoo_version": "17.0"}, remote=None)["odoo version"]["ok"] is True
+        )
+
+    def test_an_unknown_series_is_not_compared(self):
+        got = _import(source=None, file_facts={"error": "", "odoo_version": ""}, remote=None)["odoo version"]
+        assert got["ok"] is True and "not compared" in got["detail"]
+
+    def test_an_unusable_file_blocks_with_its_own_reason(self):
+        got = _import(source=None, file_facts={"error": "unknown format", "odoo_version": ""}, remote=None)["import file"]
+        assert got["ok"] is False and got["detail"] == "unknown format"
+
+    def test_invalid_identifiers_block(self):
+        assert _import(source=_endpoint("prod", db_name="bad name"), remote=None)["database identifiers"]["ok"] is False
+
+    def test_an_undeployed_destination_blocks(self):
+        assert _import(remote=_import_remote(dest_ready="no"))["destination"]["ok"] is False
+
+    def test_a_missing_source_database_blocks(self):
+        assert _import(remote=_import_remote(source_exists=""))["source database"]["ok"] is False
+
+    @pytest.mark.parametrize(
+        ("source_pg", "dest_pg", "ok"), [("160000", "150000", False), ("150000", "160000", True), ("", "160000", True)]
+    )
+    def test_the_postgresql_series_cannot_go_down(self, source_pg, dest_pg, ok):
+        got = _import(remote=_import_remote(source_pg_num=source_pg, dest_pg_num=dest_pg))["postgresql version"]
+        assert got["ok"] is ok
+        if not source_pg:
+            assert "not compared" in got["detail"]
+
+    def test_the_disk_needs_5_gib_plus_twice_the_size_and_the_smaller_free_value_wins(self):
+        size_kb = 10 * GIB
+        needed = 5 * GIB + 2 * size_kb
+        base = {"source_db_bytes": str(size_kb * 1024)}
+        short = _import(remote=_import_remote(free_tmp_kb=str(needed - 1), free_data_kb=str(1000 * GIB), **base))["disk space"]
+        enough = _import(remote=_import_remote(free_tmp_kb=str(needed), free_data_kb=str(needed + 1), **base))["disk space"]
+        data_short = _import(remote=_import_remote(free_tmp_kb=str(1000 * GIB), free_data_kb=str(needed - 1), **base))[
+            "disk space"
+        ]
+        assert (short["ok"], enough["ok"], data_short["ok"]) == (False, True, False)
+        assert "GiB" in short["detail"]
+
+    def test_the_file_size_counts_and_an_unmeasured_disk_blocks(self):
+        facts = {"error": "", "odoo_version": "", "bytes": 30 * GIB * 1024}
+        assert (
+            _import(source=None, file_facts=facts, remote=_import_remote(free_tmp_kb=str(60 * GIB)))["disk space"]["ok"]
+            is False
+        )
+        blind = _import(remote=_import_remote(free_tmp_kb="", free_data_kb=""))["disk space"]
+        assert blind["ok"] is False and "could not be measured" in blind["detail"]
+
+    def test_an_unreachable_server_skips_the_remote_checks(self):
+        got = _import(remote={"reachable": "no", "kind": "timeout", "error": "no answer"})
+        assert got["vps connection"]["ok"] is False
+        assert "destination" not in got
+
+    def test_a_local_blocker_does_not_open_a_session(self, monkeypatch):
+        monkeypatch.setattr(preflight, "_probe", lambda *a, **k: pytest.fail("the session was opened"))
+        checks = preflight.import_run(
+            {}, {}, dest=_endpoint(), source=_endpoint("prod", host=("o", 1)), file_facts=None, script="x"
+        )
+        assert preflight.blocking(checks)
+
+    def test_a_green_run_probes_once_and_returns_the_remote_checks(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(preflight, "_probe", lambda *a, **k: calls.append(a) or _import_remote())
+        checks = preflight.import_run(
+            {}, {"user": "u"}, dest=_endpoint(), source=_endpoint("prod"), file_facts=None, script="x"
+        )
+        assert len(calls) == 1
+        assert "disk space" in _by_name(checks)
+
+
+class TestImportDiskSpaceNotes:
+    def test_a_custom_dump_says_its_size_is_a_floor(self):
+        facts = {"error": "", "format": "custom", "odoo_version": "", "bytes": 1024}
+        got = _import(source=None, file_facts=facts)["disk space"]["detail"]
+        assert "compressed dump" in got and "several times" in got
+
+    def test_an_unmeasured_source_filestore_is_said_not_counted_silently(self):
+        got = _import(remote=_import_remote(source_filestore_kb=""))["disk space"]["detail"]
+        assert "filestore of prod not measured: its web container is not running" in got
+
+    def test_a_measured_filestore_adds_no_note(self):
+        assert "not measured" not in _import()["disk space"]["detail"]

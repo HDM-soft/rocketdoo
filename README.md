@@ -15,7 +15,7 @@ Odoo Development Framework
    - "Horacio Montaño"
 
 ## Version: 
-   - "3.17.0"
+   - "3.18.0"
 
 ----------------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -444,6 +444,7 @@ rkd instance traefik --env stage     # Install Traefik on that VPS (once per hos
 rkd instance deploy --env stage      # Deploy to staging environment
 rkd instance deploy --env prod       # Deploy to production environment
 rkd instance deploy --env stage --dry-run  # Pre-flight checks + preview; writes nothing
+rkd instance import-db --env stage --from-env prod  # Replace stage's database with prod's (same VPS); or --file backup.zip
 rkd instance status                  # Show configured environments
 ```
 

@@ -1,10 +1,13 @@
+import sys
 from pathlib import Path
 
 import yaml
 from fastapi import APIRouter
 from pydantic import BaseModel
 
+from rocketdoo.core.instance.config_manager import InstanceConfigManager
 from rocketdoo.core.models import InstanceConfig
+from rocketdoo.core.ssh_manager import env_ref_name, resolve_env_ref
 
 router = APIRouter()
 
@@ -22,6 +25,67 @@ def _load_instances() -> InstanceConfig:
         return InstanceConfig.model_validate(yaml.safe_load(cfg.read_text()) or {})
     except Exception:
         return InstanceConfig()
+
+
+_ENVIRONMENTS = ("stage", "prod")
+
+
+def _password_error(env: str, vps: dict) -> str:
+    """Why this environment would make the CLI prompt for a password, or `` if it would not.
+
+    The import runs without a terminal, so a prompt would hang or fail: the
+    variable has to be exported before `rkd gui` starts.
+    """
+    if vps.get("auth_method", "ssh_key") != "password":
+        return ""
+    password = vps.get("password", "")
+    name = env_ref_name(password)
+    if name and not resolve_env_ref(password):
+        return f"{env}: the environment variable {name} is not set; export it before starting rkd gui"
+    if not password:
+        return f"{env}: password authentication without a password; set it in instance.yaml"
+    return ""
+
+
+def build_import_command(root: Path, env: str, from_env: str, file: str, dry_run: bool) -> tuple[list[str] | None, str]:
+    """Build the argv that runs `rkd instance import-db` for the GUI.
+
+    Validated by membership against the real `instance.yaml`, never by regex:
+    this is the barrier between the browser and a command that replaces a
+    database. The file must be an absolute path to an existing file.
+    """
+    try:
+        environments = InstanceConfigManager(root).load().get("environments", {})
+    except Exception:
+        return None, "instance.yaml not found or unreadable"
+    if env not in _ENVIRONMENTS or env not in environments:
+        return None, f"unknown environment: {env}"
+    if bool(from_env) == bool(file):
+        return None, "one of from_env or file is required, and not both"
+    if from_env:
+        if from_env not in _ENVIRONMENTS or from_env not in environments:
+            return None, f"unknown environment: {from_env}"
+        if from_env == env:
+            return None, "the source must be a different environment than the destination"
+    elif not Path(file).is_absolute() or not Path(file).is_file():
+        return None, "file must be the absolute path of an existing file"
+    for name in (env, from_env):
+        error = name and _password_error(name, environments[name].get("vps") or {})
+        if error:
+            return None, error
+    source = ["--from-env", from_env] if from_env else ["--file", file]
+    return [
+        sys.executable,
+        "-c",
+        "from rocketdoo.cli import main; main()",
+        "instance",
+        "import-db",
+        "--env",
+        env,
+        *source,
+        *(["--dry-run"] if dry_run else []),
+        "--yes",
+    ], ""
 
 
 @router.get("")

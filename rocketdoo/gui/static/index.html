@@ -630,6 +630,13 @@ const L = {
     seedDatabase: `Base de datos de origen`,
     seedNone: `Ninguna — base nueva de cero (recomendado)`,
     seedSaved: `Origen de {env} guardado`,
+    importDatabase: `Importar base`,
+    importCompleted: `Importación en {env} completada`,
+    importFailed: `Falló la importación en {env}`,
+    importFromFile: `Un archivo`,
+    importFromEnv: `Desde {env}`,
+    importFilePath: `Ruta absoluta del archivo (zip de Odoo, .dump o .sql)`,
+    importConfirmTyped: `Esto reemplaza la base de datos y el filestore de {env} por los de {source}. Los usuarios y sus contraseñas pasan a ser los del origen.\n\nPara confirmar, escribí el nombre del entorno: {env}`,
     seedConfirmTyped: `Esto restaura la base local "{db}" como la base de {env} en el servidor.\n\nPara confirmar, escribí el nombre del entorno: {env}`,
     seedWarning: `Aviso del despliegue: {detail}`,
     dryRunPrefixOutput: `[simulación] `,
@@ -1015,6 +1022,13 @@ const L = {
     seedDatabase: `Seed database`,
     seedNone: `None — fresh database from scratch (recommended)`,
     seedSaved: `{env} seed saved`,
+    importDatabase: `Import database`,
+    importCompleted: `Import into {env} completed`,
+    importFailed: `Import into {env} failed`,
+    importFromFile: `A file`,
+    importFromEnv: `From {env}`,
+    importFilePath: `Absolute path of the file (Odoo zip, .dump or .sql)`,
+    importConfirmTyped: `This replaces the database and filestore of {env} with those of {source}. Users and their passwords become those of the source.\n\nTo confirm, type the environment name: {env}`,
     seedConfirmTyped: `This restores the local database "{db}" as the {env} database on the server.\n\nTo confirm, type the environment name: {env}`,
     seedWarning: `Deploy warning: {detail}`,
     dryRunPrefixOutput: `[dry-run] `,
@@ -1993,6 +2007,10 @@ const Instances = {
     const dry   = ref({})
     const dbs   = ref([])
     const dbsError = ref('')
+    const importSrc  = ref({})
+    const importPath = ref({})
+    const importing  = ref(null)
+    const importUrl  = ref('')
 
     async function load() {
       busy.value = true
@@ -2026,9 +2044,36 @@ const Instances = {
       finally { dep.value[env] = false }
     }
 
+    const others = i => inst.value.filter(o => o.env !== i.env)
+    function importSource(i) {
+      if (i.env in importSrc.value) return importSrc.value[i.env]
+      return others(i).length ? others(i)[0].env : ''
+    }
+    function canImport(i) {
+      return !importing.value && (importSource(i) !== '' || !!(importPath.value[i.env] || '').trim())
+    }
+    function importDb(i) {
+      const env = i.env
+      const from = importSource(i)
+      const file = (importPath.value[env] || '').trim()
+      if (!dry.value[env] &&
+          prompt(t('importConfirmTyped', { source: from || file, env: env })) !== env) return
+      const source = from ? 'from_env=' + encodeURIComponent(from) : 'file=' + encodeURIComponent(file)
+      importUrl.value = '/ws/instance/import-db?env=' + encodeURIComponent(env) + '&' + source +
+        '&dry_run=' + (dry.value[env] ? 'true' : 'false')
+      importing.value = env
+    }
+    function onImportDone(code) {
+      notify(code === 0 ? t('importCompleted', { env: importing.value }) : t('importFailed', { env: importing.value }), code === 0 ? 'ok' : 'err')
+      load()
+    }
+    function closeImport() { importing.value = null; importUrl.value = '' }
+
     onActivated(load)
-    return { inst, busy, dep, dry, dbs, dbsError, load, deploy, setSeed, I }
+    return { inst, busy, dep, dry, dbs, dbsError, load, deploy, setSeed, I,
+             importSrc, importPath, importing, importUrl, others, importSource, canImport, importDb, onImportDone, closeImport }
   },
+  components: { DockerTerminal },
   template: `
   <div class="page fade-in">
     <div class="page-header">
@@ -2089,6 +2134,21 @@ const Instances = {
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--mu);cursor:pointer;">
               <input type="checkbox" v-model="dry[i.env]" style="accent-color:var(--br);"> {{ $t('dryRun') }}
             </label>
+          </div>
+
+          <div style="border-top:1px solid var(--ln);margin-top:14px;padding-top:14px;display:grid;gap:8px;">
+            <div style="display:flex;align-items:center;gap:10px;">
+              <select :id="'import-src-'+i.env" class="input" :value="importSource(i)" @change="importSrc[i.env] = $event.target.value" :disabled="!!importing">
+                <option value="">{{ $t('importFromFile') }}</option>
+                <option v-for="o in others(i)" :key="o.env" :value="o.env">{{ $t('importFromEnv', { env: o.env }) }}</option>
+              </select>
+              <button @click="importDb(i)" class="btn btn-ghost" :disabled="!canImport(i)">
+                <span v-html="importing===i.env?I.spin:I.deploy" :class="importing===i.env?'spin':''"></span>
+                {{ $t('importDatabase') }}
+              </button>
+            </div>
+            <input v-if="importSource(i)===''" v-model="importPath[i.env]" class="input" type="text" :aria-label="$t('importFilePath')" :placeholder="$t('importFilePath')" :disabled="!!importing">
+            <DockerTerminal v-if="importing===i.env" :key="importUrl" :url="importUrl" :label="'rkd instance import-db --env '+i.env" @done="onImportDone" @close="closeImport" />
           </div>
         </div>
       </div>
