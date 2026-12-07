@@ -390,3 +390,11 @@ class TestTheCommand:
         assert "compare the instance" in result.output
         assert "keep their passwords" in result.output
         assert "instance_prod_db.env" not in result.output
+
+
+@KINDS
+def test_the_seed_rsync_is_private(kind, tmp_path, monkeypatch, dumps):
+    vps = _Vps(state="absent")
+    _deploy(kind, tmp_path, monkeypatch, vps, seed_database="dev_db")
+
+    assert all("--chmod=D700,F600" in args for args in vps.rsyncs_to("/var/tmp/rkd-seed-prod/"))

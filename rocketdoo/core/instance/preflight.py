@@ -215,15 +215,10 @@ def _unreachable(kind: str, error: str) -> dict:
     return {"reachable": "no", "kind": kind, "error": error}
 
 
-def remote_facts(auth: dict, cfg: dict, *, extra_repos: list[str] = ()) -> dict:
-    vps = cfg["vps"]
-    repos = [*_enterprise_urls(cfg), *extra_repos]
-    cmd, env = build_ssh_cmd(auth, vps.get("port", 22), vps["user"], vps["host"], "bash -s", agent_forward=True)
-    timeout = _REMOTE_TIMEOUT + (_GIT_PROBE_SECONDS if repos else 0)
+def _probe(auth: dict, vps: dict, script: str, timeout: float, *, agent_forward: bool = True) -> dict:
+    cmd, env = build_ssh_cmd(auth, vps.get("port", 22), vps["user"], vps["host"], "bash -s", agent_forward=agent_forward)
     try:
-        result = subprocess.run(
-            cmd, input=_remote_script(cfg, repos), capture_output=True, text=True, timeout=timeout, env=env
-        )
+        result = subprocess.run(cmd, input=script, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return _unreachable("timeout", f"no answer after {timeout}s")
     except (subprocess.SubprocessError, OSError) as error:
@@ -234,6 +229,12 @@ def remote_facts(auth: dict, cfg: dict, *, extra_repos: list[str] = ()) -> dict:
     if facts.get(_SENTINEL) != "yes":
         return _unreachable("truncated", "the VPS answered but the probe ended before it finished")
     return {**facts, "reachable": "yes"}
+
+
+def remote_facts(auth: dict, cfg: dict, *, extra_repos: list[str] = ()) -> dict:
+    repos = [*_enterprise_urls(cfg), *extra_repos]
+    timeout = _REMOTE_TIMEOUT + (_GIT_PROBE_SECONDS if repos else 0)
+    return _probe(auth, cfg["vps"], _remote_script(cfg, repos), timeout)
 
 
 def _check(name: str, level: str, ok: bool, detail: str, hint: str = "") -> Check:
@@ -291,27 +292,33 @@ def _major(version) -> int:
     return int(match.group()) if match else 0
 
 
-def _postgresql_version_check(local: dict, target: int, where: str) -> Check:
+def _postgresql_version_check(
+    source: int | None,
+    target: int | None,
+    where: str,
+    *,
+    origin: str = "local",
+    remedy: str = "or choose no seed database.",
+) -> Check:
     """Block a dump from a newer PostgreSQL than the one that must restore it.
 
     Blocking rather than a warning because it cannot work: pg_restore refuses
     an archive written by a newer major, and finding that out after the
     transfer costs the whole upload. The other direction restores fine.
     """
-    source = _int(local.get("local_pg_major"))
     if not source or not target:
-        unknown = "the local server" if not source else where
+        unknown = f"the {origin} server" if not source else where
         return _check("postgresql version", "block", True, f"version of {unknown} unknown: not compared")
     ok = source <= target
     return _check(
         "postgresql version",
         "block",
         ok,
-        f"local PostgreSQL {source} restores into {where} ({target})"
+        f"{origin} PostgreSQL {source} restores into {where} ({target})"
         if ok
-        else f"the local dump comes from PostgreSQL {source} and {where} runs {target}",
+        else f"the {origin} dump comes from PostgreSQL {source} and {where} runs {target}",
         f"A dump from a newer PostgreSQL does not restore into an older one. Raise the server to {source} or "
-        f"later (db_version on a Docker deploy), or choose no seed database.",
+        f"later (db_version on a Docker deploy), {remedy}",
     )
 
 
@@ -422,7 +429,9 @@ def _remote_checks(cfg: dict, remote: dict, env: str, local: dict) -> list[Check
         )
     )
     if cfg.get("seed_database") and not docker:
-        checks.append(_postgresql_version_check(local, _major(remote.get("pg_major")), "the VPS cluster"))
+        checks.append(
+            _postgresql_version_check(_int(local.get("local_pg_major")), _major(remote.get("pg_major")), "the VPS cluster")
+        )
     if docker and cfg.get("domain"):
         running = remote.get("traefik_running") == "yes"
         attached = remote.get("traefik_attached") == "yes"
@@ -563,7 +572,11 @@ def _seed_checks(cfg: dict, local: dict) -> list[Check]:
         )
     ]
     if found and cfg.get("type", "docker") == "docker":
-        checks.append(_postgresql_version_check(local, _major(cfg.get("db_version")), f"db_version {cfg.get('db_version')}"))
+        checks.append(
+            _postgresql_version_check(
+                _int(local.get("local_pg_major")), _major(cfg.get("db_version")), f"db_version {cfg.get('db_version')}"
+            )
+        )
     return checks
 
 
@@ -680,3 +693,165 @@ def run(project_root: Path, auth: dict, cfg: dict, *, env: str) -> list[Check]:
     if blocking(checks):
         return checks
     return evaluate(cfg, local, remote_facts(auth, cfg, extra_repos=local["gitman_urls"]), env=env)
+
+
+def _gib(kb: int) -> str:
+    return f"{kb / (1024 * 1024):.1f} GiB"
+
+
+def _import_local_checks(dest: dict, source: dict | None, file_facts: dict | None) -> list[Check]:
+    names = [dest["db_user"], dest["db_name"], *([source["db_name"]] if source else [])]
+    invalid = invalid_identifiers(*names)
+    checks = [
+        _check(
+            "database identifiers",
+            "block",
+            not invalid,
+            "db_user and db_name are valid" if not invalid else f"not a valid PostgreSQL identifier: {', '.join(invalid)}",
+            "Up to 63 letters, digits and underscores, not starting with a digit.",
+        )
+    ]
+    if source:
+        same_host = dest["host"] == source["host"]
+        checks.append(
+            _check(
+                "same host",
+                "block",
+                same_host,
+                f"{dest['env']} and {source['env']} are on the same server"
+                if same_host
+                else f"{source['env']} is on {source['host'][0]}:{source['host'][1]} and {dest['env']} on {dest['host'][0]}:{dest['host'][1]}",
+                "This version imports from an environment on the same server. Download a dump from the source "
+                "and use --file instead.",
+            )
+        )
+        if same_host:
+            both_native = dest["type"] == "native" and source["type"] == "native"
+            checks.append(
+                _check(
+                    "native pair",
+                    "block",
+                    not both_native,
+                    "the two environments do not share one Odoo service"
+                    if not both_native
+                    else "both environments are native on the same server and share one Odoo service",
+                    "Native environments on one host share /etc/odoo and the odoo service (#319): stopping odoo "
+                    "to restore would stop both. Use --file with a dump of the source instead.",
+                )
+            )
+    wanted = _major(dest["odoo_version"])
+    found = _major(source["odoo_version"] if source else (file_facts or {}).get("odoo_version"))
+    if not wanted or not found:
+        checks.append(_check("odoo version", "block", True, "Odoo series unknown on one side: not compared"))
+    else:
+        checks.append(
+            _check(
+                "odoo version",
+                "block",
+                wanted == found,
+                f"both are Odoo {wanted}"
+                if wanted == found
+                else f"the source is Odoo {found} and {dest['env']} runs {wanted}",
+                "A database only runs on the Odoo series that made it. Upgrade it first, or set odoo_version to match.",
+            )
+        )
+    if file_facts is not None:
+        error = file_facts.get("error", "")
+        checks.append(
+            _check(
+                "import file",
+                "block",
+                not error,
+                "the file is a usable database dump" if not error else error,
+                "Use a zip from the Odoo database manager (with dump.sql), a pg_dump custom dump or a .sql file.",
+            )
+        )
+    return checks
+
+
+def _import_disk_check(remote: dict, size_kb: int, note: str = "") -> Check:
+    free = [kb for kb in (_int(remote.get("free_tmp_kb")), _int(remote.get("free_data_kb"))) if kb]
+    needed = _MIN_FREE_KB + 2 * size_kb
+    hint = "Free some space on the VPS: the files and the restored copy exist side by side."
+    if not free:
+        return _check("disk space", "block", False, "free space on the VPS could not be measured", hint)
+    return _check(
+        "disk space",
+        "block",
+        min(free) >= needed,
+        f"{_gib(min(free))} free, {_gib(needed)} needed (5 GiB plus twice the {_gib(size_kb)} to import){note}",
+        hint,
+    )
+
+
+def import_checks(dest: dict, source: dict | None, file_facts: dict | None, remote: dict | None = None) -> list[Check]:
+    """The checks of `rkd instance import-db`, all blocking; remote ones only with `remote`."""
+    checks = _import_local_checks(dest, source, file_facts)
+    if remote is None:
+        return checks
+    reachable = remote.get("reachable") == "yes"
+    checks.append(
+        _check(
+            "vps connection",
+            "block",
+            reachable,
+            "the VPS answers" if reachable else f"{remote.get('error', 'no details')}",
+            _CONNECTION_HINTS.get(remote.get("kind"), _CONNECTION_DEFAULT_HINT),
+        )
+    )
+    if not reachable:
+        return checks
+    ready = remote.get("dest_ready") == "yes"
+    checks.append(
+        _check(
+            "destination",
+            "block",
+            ready,
+            f"{dest['env']} is deployed and running"
+            if ready
+            else f"{dest['env']} is not deployed or its database is not running",
+            f"Run rkd instance deploy --env {dest['env']} first: the db service or the Odoo service must exist and run. "
+            "This command starts nothing.",
+        )
+    )
+    if source:
+        exists = remote.get("source_exists") == "1"
+        checks.append(
+            _check(
+                "source database",
+                "block",
+                exists,
+                f"{source['db_name']} exists on this server"
+                if exists
+                else f"{source['db_name']} was not found on this server",
+                f"Is {source['env']} deployed and running on this host?",
+            )
+        )
+        checks.append(
+            _postgresql_version_check(
+                _int(remote.get("source_pg_num")) // 10000,
+                _int(remote.get("dest_pg_num")) // 10000,
+                dest["env"],
+                origin=source["env"],
+                remedy=f"or import a dump made with a PostgreSQL no newer than {dest['env']}'s.",
+            )
+        )
+        size_kb = _int(remote.get("source_db_bytes")) // 1024 + _int(remote.get("source_filestore_kb"))
+        note = ""
+        if not str(remote.get("source_filestore_kb", "")).strip():
+            note = f"; filestore of {source['env']} not measured: its web container is not running"
+    else:
+        size_kb = _int((file_facts or {}).get("bytes")) // 1024
+        note = ""
+        if (file_facts or {}).get("format") == "custom":
+            note = "; a compressed dump is measured by its file size and the restored database may take several times that"
+    checks.append(_import_disk_check(remote, size_kb, note))
+    return checks
+
+
+def import_run(auth: dict, vps: dict, *, dest: dict, source: dict | None, file_facts: dict | None, script: str) -> list[Check]:
+    """Local checks first: a failure already known does not wait for an SSH session."""
+    local = import_checks(dest, source, file_facts)
+    if blocking(local):
+        return local
+    return import_checks(dest, source, file_facts, _probe(auth, vps, script, _REMOTE_TIMEOUT, agent_forward=False))
