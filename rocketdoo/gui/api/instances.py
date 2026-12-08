@@ -1,3 +1,4 @@
+import re
 import sys
 from pathlib import Path
 
@@ -28,6 +29,19 @@ def _load_instances() -> InstanceConfig:
 
 
 _ENVIRONMENTS = ("stage", "prod")
+_WINDOWS_PATH = re.compile(r"^([A-Za-z]):[\\/](.*)$")
+
+
+def local_path(raw: str) -> str:
+    """The path as this host sees it: `C:\\x\\y.zip` is `/mnt/c/x/y.zip` under WSL.
+
+    Strips the quotes Windows adds with "Copy as path".
+    """
+    path = raw.strip().strip('"').strip()
+    match = _WINDOWS_PATH.match(path)
+    if not match:
+        return path
+    return f"/mnt/{match.group(1).lower()}/" + match.group(2).replace("\\", "/")
 
 
 def _password_error(env: str, vps: dict) -> str:
@@ -67,8 +81,10 @@ def build_import_command(root: Path, env: str, from_env: str, file: str, dry_run
             return None, f"unknown environment: {from_env}"
         if from_env == env:
             return None, "the source must be a different environment than the destination"
-    elif not Path(file).is_absolute() or not Path(file).is_file():
-        return None, "file must be the absolute path of an existing file"
+    else:
+        file = local_path(file)
+        if not Path(file).is_absolute() or not Path(file).is_file():
+            return None, f"file must be the absolute path of an existing file: {file}"
     for name in (env, from_env):
         error = name and _password_error(name, environments[name].get("vps") or {})
         if error:
