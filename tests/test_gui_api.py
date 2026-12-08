@@ -1969,6 +1969,33 @@ class TestBuildImportCommand:
         assert self._build(env="qa", from_env="prod")[0] is None
         assert self._build(env="stage", from_env="qa")[0] is None
 
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [
+            (r'"C:\Users\me\Downloads\prod 1.zip"', "/mnt/c/Users/me/Downloads/prod 1.zip"),
+            ("D:/backups/db.dump", "/mnt/d/backups/db.dump"),
+            ("  /home/me/db.sql  ", "/home/me/db.sql"),
+            ("relative.sql", "relative.sql"),
+        ],
+    )
+    def test_local_path(self, raw, expected):
+        from rocketdoo.gui.api.instances import local_path
+
+        assert local_path(raw) == expected
+
+    def test_a_windows_path_reaches_the_cli_as_its_wsl_path(self, monkeypatch):
+        from rocketdoo.gui.api import instances
+
+        dump = self.root / "b.dump"
+        dump.write_bytes(b"PGDMP")
+        monkeypatch.setattr(instances, "local_path", lambda raw: str(dump) if raw == r"C:\b.dump" else raw)
+        cmd, error = self._build(from_env="", file=r"C:\b.dump")
+        assert error == "" and cmd[cmd.index("--file") + 1] == str(dump)
+
+    def test_a_missing_file_names_the_path_it_looked_for(self):
+        cmd, error = self._build(from_env="", file=r"C:\nope\db.zip")
+        assert cmd is None and "/mnt/c/nope/db.zip" in error
+
     def test_two_sources_are_rejected(self):
         dump = self.root / "b.sql"
         dump.write_text("x")

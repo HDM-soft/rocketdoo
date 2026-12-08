@@ -1038,3 +1038,28 @@ def test_the_import_goes_through_the_websocket_not_rest():
     assert "'/instances/import" not in html
     assert "encodeURIComponent(env)" in html
     assert "import-src-" in html
+
+
+def test_the_import_terminal_does_not_depend_on_the_instance_list():
+    """The terminal opens its WebSocket when it mounts, and opening it runs
+    the import: inside the card list, a reload or a project switch that
+    unmounted the cards relaunched it with `--yes` when they came back."""
+    html = INDEX_HTML.read_text()
+    view = html[html.index("const Instances = {") : html.index("   SERVICES")]
+    terminal = view.index('<DockerTerminal :key="importUrl"')
+
+    assert view.count("rkd instance import-db --env") == 1
+    assert view.rindex('v-for="i in inst"', 0, terminal) < view.rindex("</template>", 0, terminal)
+
+
+def test_leaving_the_page_during_an_import_asks_first():
+    """Reloading does not cancel the import, but its output is lost: the
+    browser asks before leaving, and stops asking once the import is done."""
+    view = INDEX_HTML.read_text()
+    view = view[view.index("const Instances = {") : view.index("   SERVICES")]
+    done = view[view.index("function onImportDone") : view.index("function closeImport")]
+    close = view[view.index("function closeImport") : view.index("onActivated(load)")]
+    remove = "window.removeEventListener('beforeunload', warnBeforeUnload)"
+
+    assert "if (!dry.value[env]) window.addEventListener('beforeunload', warnBeforeUnload)" in view
+    assert remove in done and remove in close
