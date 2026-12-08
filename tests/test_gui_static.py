@@ -1027,3 +1027,14 @@ def test_the_vendored_vue_declares_an_exact_version():
 
 def test_the_vendored_vue_keeps_its_license_banner():
     assert "@license MIT" in VUE_RUNTIME.read_text(errors="replace")[:400]
+
+
+def test_the_import_goes_through_the_websocket_not_rest():
+    """A database import can run for hours: it streams its output through the
+    terminal and must not be a REST call that holds a threadpool slot."""
+    html = INDEX_HTML.read_text()
+
+    assert "/ws/instance/import-db" in html
+    assert "'/instances/import" not in html
+    assert "encodeURIComponent(env)" in html
+    assert "import-src-" in html

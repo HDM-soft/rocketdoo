@@ -35,11 +35,12 @@ from .config_manager import (
     db_maxconn,
     resources_for,
 )
+from .db_import import endpoint
 from .db_seed import SEEDED_MARK, native_restore_script, native_state_script
 from .enterprise import branch, clone_script
 from .gitman_remote import GITMAN_DIR, install_script
 from .secrets_store import ADMIN_LOGIN_PASSWD, ADMIN_PASSWD, PG_PASS, load, random_password, save
-from .seeding import seed, seed_dir
+from .seeding import run_import, seed, seed_dir
 from .ssh_utils import build_rsync_cmd, build_ssh_cmd, ensure_dirs_command, resolve_auth
 
 console = Console()
@@ -612,6 +613,34 @@ class NativeInstanceDeployer:
         )
         self.checks += warnings
         self._warnings += warnings
+        return ok
+
+    def import_database(
+        self,
+        *,
+        source_env: str = "",
+        source_cfg: dict | None = None,
+        file: Path | None = None,
+        dry_run: bool = False,
+    ) -> bool:
+        """Replace this environment's database with another environment's or a file's."""
+        console.print(f"\n[bold cyan]Importing a database into {self.env.upper()} on {self.host}[/bold cyan]\n")
+        ok, self.checks = run_import(
+            env=self.env,
+            dest=endpoint(self.env, self.cfg),
+            source=endpoint(source_env, source_cfg) if source_env else None,
+            file=file,
+            dry_run=dry_run,
+            auth=self.auth,
+            vps=self.cfg["vps"],
+            domain=self.cfg.get("domain", ""),
+            restore_script=native_restore_script,
+            run=lambda script, timeout: self._ssh_capture("bash -s", input=script, timeout=timeout),
+            ssh=self._ssh,
+            rsync=self._rsync,
+            verify=self._verify_odoo_answers,
+            console=console,
+        )
         return ok
 
     def _rsync(self, local: str, remote: str, extra_opts: list[str] | None = None) -> bool:

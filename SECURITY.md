@@ -216,6 +216,18 @@ mira la pantalla.
 
 ## Lo que esto NO cubre
 
+**`rkd instance import-db --file` ejecuta el SQL del archivo con privilegios altos (#357, 3.18.0).** El
+`dump.sql` de un zip del gestor de Odoo, un `.sql` plano y un dump custom (`.dump`: sus entradas de TOC
+son SQL, y un `RESET ROLE` dentro de él deshace el `--role` en el camino nativo) se restauran con `psql` o
+`pg_restore`: como superusuario de PostgreSQL en el camino Docker y como el usuario `postgres` en el nativo. Un dump legítimo de `pg_dump`
+puede contener `COPY ... TO PROGRAM` o `CREATE EXTENSION`, así que **filtrar el SQL rompería los backups
+buenos**, y rkd no lo hace: es el mismo modelo de confianza con el que Odoo restaura su propio zip. Lo que
+sí se valida son las rutas del zip (nada absoluto, con `..`, con `\` ni con unidad; un solo miembro malo
+rechaza el archivo entero) y el nombre del archivo. Por eso **sólo se importan archivos de confianza**: un
+backup que bajaste de tu propio servidor, no uno que te mandó un tercero. Importar entre entornos
+(`--from-env`) no tiene este riesgo: el origen es una base que ya corre en tu servidor. Además, tras
+cualquier import los usuarios de la base importada conservan las passwords del origen.
+
 **`rkd gui --open` expone el token en la lista de procesos.** `webbrowser.open()` resuelve en
 Linux a `Popen(["xdg-open", url])`, así que la URL completa —token incluido— queda como
 argumento de ese proceso y es legible con `ps aux` mientras dura. Es el mismo canal que la

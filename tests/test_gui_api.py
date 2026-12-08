@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 from click.testing import CliRunner
 
 fastapi_testclient = pytest.importorskip("fastapi.testclient")
@@ -1584,7 +1585,7 @@ class TestNoHandlerBlocksTheEventLoop:
             and any(_called_name(d.func) == "websocket" for d in node.decorator_list if isinstance(d, ast.Call))
         }
 
-        assert set(handlers) == {"ws_docker_action", "ws_odoo_update", "ws_logs"}
+        assert set(handlers) == {"ws_docker_action", "ws_odoo_update", "ws_logs", "ws_instance_import"}
         sync = sorted(name for name, node in handlers.items() if not isinstance(node, ast.AsyncFunctionDef))
         assert sync == [], f"a sync WebSocket handler does not work: {sync}"
 
@@ -1907,3 +1908,221 @@ class TestTheDeployValidateEndpoint:
 
         assert answer["total"] == 0
         assert "unexpected keyword argument" not in str(answer.get("error", ""))
+
+
+def _instances(root, prod_vps=None):
+    vps = {"host": "h", "user": "u", "port": 22, "auth_method": "ssh_key", "ssh_key": "~/.ssh/k"}
+    environments = {
+        "stage": {"type": "docker", "vps": vps, "odoo_version": "18.0"},
+        "prod": {"type": "docker", "vps": prod_vps or vps, "odoo_version": "18.0"},
+    }
+    (root / ".rkd").mkdir(exist_ok=True)
+    (root / ".rkd" / "instance.yaml").write_text(yaml.safe_dump({"environments": environments}))
+
+
+class TestBuildImportCommand:
+    @pytest.fixture(autouse=True)
+    def _yaml(self, project_dir):
+        _instances(project_dir)
+        self.root = project_dir
+
+    def _build(self, env="stage", from_env="prod", file="", dry_run=False):
+        from rocketdoo.gui.api.instances import build_import_command
+
+        return build_import_command(self.root, env, from_env, file, dry_run)
+
+    def test_from_env(self):
+        cmd, error = self._build()
+        assert error == ""
+        assert cmd[0] == sys.executable and cmd[-1] == "--yes"
+        assert cmd[cmd.index("--from-env") + 1] == "prod" and "--dry-run" not in cmd
+        assert cmd[cmd.index("--env") + 1] == "stage"
+
+    def test_file_and_dry_run(self):
+        dump = self.root / "b.dump"
+        dump.write_bytes(b"PGDMP")
+        cmd, error = self._build(from_env="", file=str(dump), dry_run=True)
+        assert error == ""
+        assert cmd[cmd.index("--file") + 1] == str(dump) and "--dry-run" in cmd and "--from-env" not in cmd
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"env": "qa"},
+            {"from_env": "qa"},
+            {"from_env": "stage"},
+            {"from_env": ""},
+            {"from_env": "", "file": "relative.sql"},
+            {"from_env": "", "file": "/does/not/exist.sql"},
+        ],
+    )
+    def test_rejections(self, kwargs, monkeypatch):
+        (self.root / "relative.sql").write_text("SELECT 1;")
+        monkeypatch.chdir(self.root)
+        cmd, error = self._build(**kwargs)
+        assert cmd is None and error
+
+    def test_only_stage_and_prod_are_accepted_even_if_the_yaml_declares_others(self):
+        data = yaml.safe_load((self.root / ".rkd" / "instance.yaml").read_text())
+        data["environments"]["qa"] = data["environments"]["stage"]
+        (self.root / ".rkd" / "instance.yaml").write_text(yaml.safe_dump(data))
+        assert self._build(env="qa", from_env="prod")[0] is None
+        assert self._build(env="stage", from_env="qa")[0] is None
+
+    def test_two_sources_are_rejected(self):
+        dump = self.root / "b.sql"
+        dump.write_text("x")
+        assert self._build(file=str(dump))[0] is None
+
+    def test_a_missing_instance_yaml(self, tmp_path_factory):
+        from rocketdoo.gui.api.instances import build_import_command
+
+        empty = tmp_path_factory.mktemp("empty")
+        assert build_import_command(empty, "stage", "prod", "", False)[0] is None
+
+    def test_a_password_variable_that_is_not_exported_names_the_variable(self, monkeypatch):
+        monkeypatch.delenv("INSTANCE_PROD_PASSWORD", raising=False)
+        _instances(self.root, {"host": "h", "user": "u", "auth_method": "password", "password": "${INSTANCE_PROD_PASSWORD}"})
+        cmd, error = self._build(env="prod", from_env="stage")
+        assert cmd is None and "INSTANCE_PROD_PASSWORD" in error and "rkd gui" in error
+        monkeypatch.setenv("INSTANCE_PROD_PASSWORD", "x")
+        assert self._build(env="prod", from_env="stage")[0] is not None
+
+    def test_the_source_password_is_checked_too(self, monkeypatch):
+        monkeypatch.delenv("INSTANCE_PROD_PASSWORD", raising=False)
+        _instances(self.root, {"host": "h", "user": "u", "auth_method": "password", "password": "${INSTANCE_PROD_PASSWORD}"})
+        assert "INSTANCE_PROD_PASSWORD" in self._build(env="stage", from_env="prod")[1]
+
+
+class _Out:
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+
+    async def readline(self):
+        return self.chunks.pop(0) if self.chunks else b""
+
+    async def read(self, n):
+        return self.chunks.pop(0) if self.chunks else b""
+
+
+class _Proc:
+    def __init__(self, chunks=()):
+        self.stdout = _Out(chunks)
+        self.returncode = None
+        self.killed = False
+
+    async def wait(self):
+        self.returncode = 0
+        return 0
+
+    def kill(self):
+        self.killed = True
+
+
+class TestImportWebSocket:
+    def test_it_launches_detached_without_stdin(self, client, project_dir, monkeypatch):
+        _instances(project_dir)
+        seen = {}
+
+        async def fake(*args, **kwargs):
+            seen.update(kwargs)
+            return _Proc()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake)
+
+        with client.websocket_connect("/ws/instance/import-db?env=stage&from_env=prod") as ws:
+            while not ws.receive_text().startswith("\x00exit:"):
+                pass
+
+        assert seen["start_new_session"] is True and seen["stdin"] == asyncio.subprocess.DEVNULL
+
+    def test_a_failed_validation_does_not_launch(self, client, project_dir, monkeypatch):
+        _instances(project_dir)
+
+        async def fake(*args, **kwargs):
+            raise AssertionError("launched")
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake)
+
+        with client.websocket_connect("/ws/instance/import-db?env=stage&from_env=stage") as ws:
+            assert ws.receive_text().startswith("[error]")
+            assert ws.receive_text() == "\x00exit:1"
+
+
+class TestOneImportPerEnvironment:
+    def test_a_second_import_into_the_same_environment_is_refused_until_the_first_ends(self, client, project_dir, monkeypatch):
+        import threading
+        import time
+
+        _instances(project_dir)
+        release = threading.Event()
+        launched = []
+
+        class _Hanging(_Proc):
+            async def readline(self):
+                for _ in range(300):
+                    if release.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                return b""
+
+        async def fake(*args, **kwargs):
+            proc = _Proc()
+            proc.stdout = _Out([])
+            proc.stdout.readline = _Hanging().readline
+            launched.append(args)
+            return proc
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake)
+        url = "/ws/instance/import-db?env=stage&from_env=prod"
+
+        with client.websocket_connect(url) as first:
+            time.sleep(0.1)
+            with client.websocket_connect(url) as second:
+                assert second.receive_text() == "[error] an import into stage is already running"
+                assert second.receive_text() == "\x00exit:1"
+            assert len(launched) == 1
+            with client.websocket_connect("/ws/instance/import-db?env=prod&from_env=stage") as other:
+                time.sleep(0.1)
+                assert len(launched) == 2
+                release.set()
+                while not other.receive_text().startswith("\x00exit:"):
+                    pass
+            while not first.receive_text().startswith("\x00exit:"):
+                pass
+
+        for _ in range(40):
+            with client.websocket_connect(url) as again:
+                if not again.receive_text().startswith("[error]"):
+                    break
+            time.sleep(0.05)
+        assert len(launched) == 3
+
+
+class _Socket:
+    async def send_text(self, text):
+        raise WebSocketDisconnect()
+
+    async def close(self):
+        pass
+
+
+class TestStreamProcessDetach:
+    def _run(self, monkeypatch, detach):
+        from rocketdoo.gui.server import _stream_process
+
+        proc = _Proc([b"one\n", b"two\n", b"three\n"])
+
+        async def fake(*args, **kwargs):
+            return proc
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake)
+        asyncio.run(_stream_process(_Socket(), ["x"], timeout=None, detach=detach))
+        return proc
+
+    def test_a_detached_process_is_drained_not_killed(self, monkeypatch):
+        proc = self._run(monkeypatch, detach=True)
+        assert proc.killed is False and proc.stdout.chunks == [] and proc.returncode == 0
+
+    def test_without_detach_it_is_still_killed(self, monkeypatch):
+        assert self._run(monkeypatch, detach=False).killed is True

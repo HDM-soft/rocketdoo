@@ -11,6 +11,7 @@ from starlette.datastructures import Headers, QueryParams
 from starlette.routing import get_route_path
 
 from rocketdoo import __version__
+from rocketdoo.gui.api.instances import build_import_command
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -18,7 +19,13 @@ DEFAULT_PORT = 8070
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 
 
-async def _stream_process(websocket: WebSocket, cmd: list[str], timeout: float = 600.0, cwd: Path | None = None) -> None:
+async def _stream_process(
+    websocket: WebSocket,
+    cmd: list[str],
+    timeout: float | None = 600.0,
+    cwd: Path | None = None,
+    detach: bool = False,
+) -> None:
     """Stream a subprocess's combined stdout/stderr over an already-accepted websocket.
 
     Emits each line as its own text message, then a final ``\\x00exit:{code}``
@@ -26,6 +33,10 @@ async def _stream_process(websocket: WebSocket, cmd: list[str], timeout: float =
     validation failure, already sent its own error and exit banner instead of
     calling this at all. Shared by every route that runs a CLI command and
     shows its live output in the frontend's DockerTerminal.
+
+    `timeout=None` waits for output without a limit. `detach` is for commands
+    that must finish even if the browser goes away: no stdin and a session of
+    their own, and on exit the output is drained instead of killing the process.
     """
     process = None
     try:
@@ -34,6 +45,7 @@ async def _stream_process(websocket: WebSocket, cmd: list[str], timeout: float =
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             cwd=cwd,
+            **({"stdin": asyncio.subprocess.DEVNULL, "start_new_session": True} if detach else {}),
         )
         while True:
             line = await asyncio.wait_for(process.stdout.readline(), timeout=timeout)
@@ -59,7 +71,12 @@ async def _stream_process(websocket: WebSocket, cmd: list[str], timeout: float =
     finally:
         if process and process.returncode is None:
             try:
-                process.kill()
+                if detach:
+                    while await process.stdout.read(65536):
+                        pass
+                    await process.wait()
+                else:
+                    process.kill()
             except Exception:
                 pass
         try:
@@ -237,6 +254,29 @@ def create_app(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str | N
             await websocket.close()
             return
         await _stream_process(websocket, cmd, cwd=root)
+
+    importing: set[str] = set()
+
+    @app.websocket("/ws/instance/import-db")
+    async def ws_instance_import(websocket: WebSocket, env: str, from_env: str = "", file: str = "", dry_run: bool = False):
+        await websocket.accept()
+        root = Path.cwd()
+        cmd, error = await run_in_threadpool(build_import_command, root, env, from_env, file, dry_run)
+        if error:
+            await websocket.send_text(f"[error] {error}")
+            await websocket.send_text("\x00exit:1")
+            await websocket.close()
+            return
+        if env in importing:
+            await websocket.send_text(f"[error] an import into {env} is already running")
+            await websocket.send_text("\x00exit:1")
+            await websocket.close()
+            return
+        importing.add(env)
+        try:
+            await _stream_process(websocket, cmd, timeout=None, cwd=root, detach=True)
+        finally:
+            importing.discard(env)
 
     @app.websocket("/ws/logs/{container_name}")
     async def ws_logs(websocket: WebSocket, container_name: str, tail: int = 150):

@@ -51,6 +51,18 @@ def _confirm_seed(env: str, seed_database: str, remote_db: str, host: str) -> bo
     return Confirm.ask(f"Restore it as {remote_db} on {env}?", default=False)
 
 
+def _confirm_import(env: str, label: str, remote_db: str, host: str) -> bool:
+    """Ask before replacing the database of an environment: the old one is not kept."""
+    console.print(
+        f"\n[yellow]⚠  The database [bold]{remote_db}[/bold] and its filestore on {host} will be REPLACED by "
+        f"{label}. Odoo is stopped while it happens, and its users and passwords become those of the source.[/yellow]"
+    )
+    if env == "prod":
+        console.print("[bold red]This replaces the data of PRODUCTION and cannot be undone.[/bold red]")
+        return Prompt.ask("Type 'prod' to confirm") == "prod"
+    return Confirm.ask(f"Replace the database of {env}?", default=False)
+
+
 @click.group(name="instance")
 def instance():
     """Deploy complete Odoo instances to VPS (stage / prod).
@@ -75,6 +87,10 @@ def instance():
     # Deploy prod (dry-run first)
     rkd instance deploy --env prod --dry-run
     rkd instance deploy --env prod
+
+    \b
+    # Bring prod's database into stage
+    rkd instance import-db --env stage --from-env prod
 
     \b
     # Check status of deployed instances
@@ -336,6 +352,152 @@ def instance_deploy(env, dry_run, yes):
     console.print()
     # A failed deploy and a blocked dry-run are failures of the command:
     # `rkd instance deploy --dry-run && rkd instance deploy` has to stop.
+    if not success:
+        raise SystemExit(1)
+
+
+@instance.command(name="import-db")
+@click.option(
+    "--env", "-e", required=True, type=click.Choice(["stage", "prod"]), help="Environment that receives the database"
+)
+@click.option(
+    "--from-env", "from_env", type=click.Choice(["stage", "prod"]), help="Environment on the same server to copy from"
+)
+@click.option(
+    "--file",
+    "file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Odoo database zip, pg_dump custom dump or .sql file",
+)
+@click.option("--dry-run", is_flag=True, help="Run the pre-flight and describe what would happen, changing nothing")
+@click.option("--yes", "-y", is_flag=True, help="Skip confirmation prompt")
+def instance_import_db(env, from_env, file, dry_run, yes):
+    """Replace the database of an environment with another's or a backup.
+
+    \b
+    The database and filestore of --env are replaced; the source is never
+    touched. Odoo of --env is stopped during the restore and started again.
+
+    \b
+      rkd instance import-db --env stage --from-env prod
+      rkd instance import-db --env prod --file backup.zip
+    """
+    if bool(from_env) == bool(file):
+        raise click.UsageError("one of --from-env or --file is required, and they are mutually exclusive")
+    if from_env == env:
+        raise click.UsageError("--from-env must be a different environment than --env")
+
+    from rocketdoo.core.instance.config_manager import InstanceConfigManager
+    from rocketdoo.core.instance.deployer_docker import DockerInstanceDeployer
+    from rocketdoo.core.instance.deployer_native import NativeInstanceDeployer
+
+    project_path = Path.cwd()
+    mgr = InstanceConfigManager(project_path)
+
+    if not mgr.exists():
+        console.print("\n[red]No instance.yaml found. Run rkd instance init first.[/red]\n")
+        raise SystemExit(1)
+
+    try:
+        env_config = mgr.get_env(env)
+        source_config = mgr.get_env(from_env) if from_env else None
+    except Exception as e:
+        console.print(f"\n[red]Error loading config: {e}[/red]\n")
+        raise SystemExit(1)
+
+    for name, cfg in ((env, env_config), (from_env, source_config)):
+        if name and not cfg:
+            console.print(f'\n[red]Environment "{name}" not found in instance.yaml.[/red]')
+            console.print("[dim]Run rkd instance init to add it.[/dim]\n")
+            raise SystemExit(1)
+
+    dep_type = env_config.get("type", "docker")
+    host = env_config.get("vps", {}).get("host", "?")
+    remote_db = env_config.get("db_name") or env_config.get("db_user") or f"odoo_{env}"
+    if from_env:
+        source_db = source_config.get("db_name") or source_config.get("db_user") or f"odoo_{from_env}"
+        label = f"{from_env} ({source_db})"
+    else:
+        label = str(file)
+
+    console.print()
+    if dry_run:
+        console.print(
+            Panel("[bold yellow]DRY-RUN MODE — no changes will be made[/bold yellow]", border_style="yellow", box=box.ROUNDED)
+        )
+        console.print()
+    console.print(
+        Panel(
+            f"[bold cyan]Importing a database into {env.upper()}[/bold cyan]\n\n"
+            f"[dim]From   :[/dim] {label}\n"
+            f"[dim]To     :[/dim] {env} ({remote_db}) on {host}\n"
+            "[dim]The database and filestore of the destination are replaced.[/dim]",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
+    )
+
+    if not yes and not dry_run and not _confirm_import(env, label, remote_db, host):
+        console.print("[dim]Cancelled.[/dim]\n")
+        raise SystemExit(1)
+
+    try:
+        if dep_type == "docker":
+            deployer = DockerInstanceDeployer(env, env_config, project_path)
+        elif dep_type == "native":
+            deployer = NativeInstanceDeployer(env, env_config, project_path)
+        else:
+            console.print(f"\n[red]Unknown deployment type: {dep_type}[/red]\n")
+            raise SystemExit(1)
+
+        success = deployer.import_database(source_env=from_env or "", source_cfg=source_config, file=file, dry_run=dry_run)
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Import cancelled.[/yellow]\n")
+        raise SystemExit(130)
+    except Exception as e:
+        console.print(f"\n[red]Import error: {e}[/red]\n")
+        if click.get_current_context().obj and click.get_current_context().obj.get("verbose"):
+            import traceback
+
+            console.print("[dim]" + traceback.format_exc() + "[/dim]")
+        raise SystemExit(1)
+
+    console.print()
+    if dry_run:
+        if success:
+            body = "[bold green]Dry-run complete — nothing was imported[/bold green]\n\n[dim]The VPS was read, never written.[/dim]"
+        else:
+            body = (
+                "[bold red]Dry-run found blocking problems[/bold red]\n\n"
+                "[dim]Fix the checks marked above and run the dry-run again.[/dim]"
+            )
+        console.print(Panel(body, border_style="green" if success else "red", box=box.ROUNDED))
+    elif success:
+        warnings = [c for c in getattr(deployer, "checks", []) if c["level"] == "warn" and not c["ok"]]
+        warning_line = "".join(f"\n[yellow]⚠  {c['detail']}[/yellow]\n[dim]{c['hint']}[/dim]" for c in warnings)
+        base_url = "set web.base.url, " if env_config.get("domain") else ""
+        neutralized = f"regenerated database.uuid, archived the Mailpit mail server, {base_url}cleared web assets"
+        if env == "stage":
+            neutralized = "switched off crons, mail, fetchmail, payment providers and the enterprise code; " + neutralized
+        body = (
+            "[bold green]Import complete[/bold green]\n\n"
+            f"[dim]From       :[/dim] {label}\n"
+            f"[dim]To         :[/dim] {env} ({remote_db}) on {host}\n"
+            f"[dim]Neutralized:[/dim] {neutralized}\n"
+            f"[dim]Admin      :[/dim] the users of {label} keep their passwords; "
+            f".rkd/secrets/instance_{env}_db.env no longer describes the admin user"
+            f"{warning_line}"
+        )
+        console.print(Panel(body, border_style="green", box=box.DOUBLE))
+    else:
+        console.print(
+            Panel(
+                "[bold red]Import failed[/bold red]\n\n[dim]Review the output above for details.[/dim]",
+                border_style="red",
+                box=box.ROUNDED,
+            )
+        )
+    console.print()
     if not success:
         raise SystemExit(1)
 
