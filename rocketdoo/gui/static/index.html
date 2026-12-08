@@ -2148,11 +2148,14 @@ const Instances = {
               </button>
             </div>
             <input v-if="importSource(i)===''" v-model="importPath[i.env]" class="input" type="text" :aria-label="$t('importFilePath')" :placeholder="$t('importFilePath')" :disabled="!!importing">
-            <DockerTerminal v-if="importing===i.env" :key="importUrl" :url="importUrl" :label="'rkd instance import-db --env '+i.env" @done="onImportDone" @close="closeImport" />
           </div>
         </div>
       </div>
     </template>
+
+    <div v-if="importing" style="margin-top:14px;">
+      <DockerTerminal :key="importUrl" :url="importUrl" :label="'rkd instance import-db --env '+importing" @done="onImportDone" @close="closeImport" />
+    </div>
   </div>`
 }
 
