@@ -2062,12 +2062,18 @@ const Instances = {
       importUrl.value = '/ws/instance/import-db?env=' + encodeURIComponent(env) + '&' + source +
         '&dry_run=' + (dry.value[env] ? 'true' : 'false')
       importing.value = env
+      if (!dry.value[env]) window.addEventListener('beforeunload', warnBeforeUnload)
     }
+    function warnBeforeUnload(e) { e.preventDefault(); e.returnValue = '' }
     function onImportDone(code) {
+      window.removeEventListener('beforeunload', warnBeforeUnload)
       notify(code === 0 ? t('importCompleted', { env: importing.value }) : t('importFailed', { env: importing.value }), code === 0 ? 'ok' : 'err')
       load()
     }
-    function closeImport() { importing.value = null; importUrl.value = '' }
+    function closeImport() {
+      window.removeEventListener('beforeunload', warnBeforeUnload)
+      importing.value = null; importUrl.value = ''
+    }
 
     onActivated(load)
     return { inst, busy, dep, dry, dbs, dbsError, load, deploy, setSeed, I,
@@ -2148,11 +2154,14 @@ const Instances = {
               </button>
             </div>
             <input v-if="importSource(i)===''" v-model="importPath[i.env]" class="input" type="text" :aria-label="$t('importFilePath')" :placeholder="$t('importFilePath')" :disabled="!!importing">
-            <DockerTerminal v-if="importing===i.env" :key="importUrl" :url="importUrl" :label="'rkd instance import-db --env '+i.env" @done="onImportDone" @close="closeImport" />
           </div>
         </div>
       </div>
     </template>
+
+    <div v-if="importing" style="margin-top:14px;">
+      <DockerTerminal :key="importUrl" :url="importUrl" :label="'rkd instance import-db --env '+importing" @done="onImportDone" @close="closeImport" />
+    </div>
   </div>`
 }
 
