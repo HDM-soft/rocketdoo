@@ -27,6 +27,12 @@ def _docker_available() -> bool:
         return False
 
 
+@pytest.fixture(autouse=True)
+def _no_git_head(request, monkeypatch):
+    if not request.module.__name__.endswith("test_history"):
+        monkeypatch.setattr("rocketdoo.core.history.git_head", lambda root: "")
+
+
 @pytest.fixture(scope="session")
 def docker_available() -> bool:
     return _docker_available()
