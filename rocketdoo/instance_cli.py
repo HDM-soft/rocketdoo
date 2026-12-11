@@ -388,6 +388,7 @@ def instance_import_db(env, from_env, file, dry_run, yes):
         raise click.UsageError("--from-env must be a different environment than --env")
 
     from rocketdoo.core.instance.config_manager import InstanceConfigManager
+    from rocketdoo.core.instance.db_seed import runs_odoo_neutralize
     from rocketdoo.core.instance.deployer_docker import DockerInstanceDeployer
     from rocketdoo.core.instance.deployer_native import NativeInstanceDeployer
 
@@ -479,6 +480,8 @@ def instance_import_db(env, from_env, file, dry_run, yes):
         neutralized = f"regenerated database.uuid, archived the Mailpit mail server, {base_url}cleared web assets"
         if env == "stage":
             neutralized = "switched off crons, mail, fetchmail, payment providers and the enterprise code; " + neutralized
+            if runs_odoo_neutralize(env, env_config.get("odoo_version", "")):
+                neutralized = "ran odoo neutralize; " + neutralized
         body = (
             "[bold green]Import complete[/bold green]\n\n"
             f"[dim]From       :[/dim] {label}\n"

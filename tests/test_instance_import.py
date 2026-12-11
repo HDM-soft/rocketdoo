@@ -12,7 +12,15 @@ from rocketdoo.core.instance import config_manager, db_seed, deployer_docker, de
 
 GREEN = [{"name": "x", "level": "block", "ok": True, "detail": "ok", "hint": ""}]
 RED = [{"name": "x", "level": "block", "ok": False, "detail": "no", "hint": "fix"}]
-DEST = {"env": "stage", "type": "docker", "db_user": "odoo_stage", "db_name": "odoo_stage", "dir": "/d", "host": ("h", 22)}
+DEST = {
+    "env": "stage",
+    "type": "docker",
+    "db_user": "odoo_stage",
+    "db_name": "odoo_stage",
+    "dir": "/d",
+    "host": ("h", 22),
+    "odoo_version": "17.0",
+}
 SOURCE = {**DEST, "env": "prod", "db_user": "odoo_prod", "db_name": "odoo_prod"}
 
 
@@ -175,6 +183,24 @@ def test_a_missing_filestore_is_a_warning_and_is_restored_without_one(green):
     assert ok
     assert "import filestore" in _names(checks)
     assert fakes.restore_kwargs["has_filestore"] is False
+
+
+def test_the_destination_series_reaches_the_restore_script(green):
+    fakes = Fakes()
+
+    _go(fakes, source=SOURCE)
+
+    assert fakes.restore_kwargs["odoo_version"] == "17.0"
+
+
+def test_a_skipped_odoo_neutralize_is_a_warning(green):
+    fakes = Fakes(restore_err=db_seed.NEUTRALIZE_SKIPPED + "\n")
+
+    ok, checks = _go(fakes, source=SOURCE)
+
+    assert ok
+    warning = next(c for c in checks if c["name"] == "import neutralize")
+    assert warning["level"] == "warn" and not warning["ok"]
 
 
 def test_the_real_preflight_is_the_one_called():
@@ -396,6 +422,15 @@ class TestTheCommand:
         assert "no filestore here" in result.output
         assert _FakeDeployer.instances[0].kwargs["source_cfg"]["db_name"] == "db_prod"
         assert _FakeDeployer.instances[0].kwargs["source_env"] == "prod"
+
+    @pytest.mark.parametrize(("version", "named"), [("18.0", True), ("15.0", False)])
+    def test_the_panel_names_odoo_neutralize_only_when_it_ran(self, monkeypatch, version, named):
+        monkeypatch.setattr(_FakeConfig, "get_env", lambda self, env: {**_cfg(env), "odoo_version": version})
+
+        result = self._invoke("--env", "stage", "--from-env", "prod", "-y")
+
+        assert result.exit_code == 0
+        assert ("ran odoo neutralize" in result.output) is named
 
     def test_a_file_reaches_the_deployer_as_a_path(self):
         dump = self.tmp_path / "b.dump"

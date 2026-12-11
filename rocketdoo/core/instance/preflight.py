@@ -24,6 +24,7 @@ from .config_manager import (
     PG_PROFILES,
     InstanceConfigManager,
     invalid_identifiers,
+    major_version,
     resources_for,
 )
 from .enterprise import REPO as ENTERPRISE_REPO
@@ -287,11 +288,6 @@ def _memory_check(cfg: dict, remote: dict, env: str) -> Check:
     )
 
 
-def _major(version) -> int:
-    match = re.match(r"\d+", str(version or ""))
-    return int(match.group()) if match else 0
-
-
 def _postgresql_version_check(
     source: int | None,
     target: int | None,
@@ -430,7 +426,9 @@ def _remote_checks(cfg: dict, remote: dict, env: str, local: dict) -> list[Check
     )
     if cfg.get("seed_database") and not docker:
         checks.append(
-            _postgresql_version_check(_int(local.get("local_pg_major")), _major(remote.get("pg_major")), "the VPS cluster")
+            _postgresql_version_check(
+                _int(local.get("local_pg_major")), major_version(remote.get("pg_major")), "the VPS cluster"
+            )
         )
     if docker and cfg.get("domain"):
         running = remote.get("traefik_running") == "yes"
@@ -574,7 +572,7 @@ def _seed_checks(cfg: dict, local: dict) -> list[Check]:
     if found and cfg.get("type", "docker") == "docker":
         checks.append(
             _postgresql_version_check(
-                _int(local.get("local_pg_major")), _major(cfg.get("db_version")), f"db_version {cfg.get('db_version')}"
+                _int(local.get("local_pg_major")), major_version(cfg.get("db_version")), f"db_version {cfg.get('db_version')}"
             )
         )
     return checks
@@ -739,8 +737,8 @@ def _import_local_checks(dest: dict, source: dict | None, file_facts: dict | Non
                     "to restore would stop both. Use --file with a dump of the source instead.",
                 )
             )
-    wanted = _major(dest["odoo_version"])
-    found = _major(source["odoo_version"] if source else (file_facts or {}).get("odoo_version"))
+    wanted = major_version(dest["odoo_version"])
+    found = major_version(source["odoo_version"] if source else (file_facts or {}).get("odoo_version"))
     if not wanted or not found:
         checks.append(_check("odoo version", "block", True, "Odoo series unknown on one side: not compared"))
     else:

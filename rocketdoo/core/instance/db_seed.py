@@ -18,7 +18,7 @@ when the database does.
 
 import shlex
 
-from .config_manager import invalid_identifiers
+from .config_manager import invalid_identifiers, major_version
 
 DUMP_FILE = "db.dump"
 SQL_FILE = "db.sql"
@@ -30,6 +30,8 @@ IGNORED_STATEMENTS = "ignored some statements"
 RESTORE_WARNING = f"warning: pg_restore {IGNORED_STATEMENTS}"
 PLAIN_RESTORE_WARNING = f"warning: psql {IGNORED_STATEMENTS}"
 STATE_PREFIX = "rkd_seed_state="
+ODOO_NEUTRALIZE_FROM = 16
+NEUTRALIZE_SKIPPED = "warning: odoo neutralize skipped"
 
 _SQL_HEREDOC = "RKD_SQL_EOF"
 _ENVIRONMENTS = ("stage", "prod")
@@ -39,6 +41,11 @@ _MAILPIT_NAME = "Mailpit (rkd)"
 _MAILPIT_HOST = "mailpit"
 
 _NEW_UUID = "uuid_in(md5(random()::text || clock_timestamp()::text)::cstring)::text"
+
+
+def runs_odoo_neutralize(env: str, odoo_version: str) -> bool:
+    """Whether Odoo's own `neutralize` command runs: towards stage, on a series that has it."""
+    return env == "stage" and major_version(odoo_version) >= ODOO_NEUTRALIZE_FROM
 
 
 def _literal(value: str) -> str:
@@ -70,6 +77,9 @@ def neutralize_sql(env: str, source_db: str, domain: str = "") -> str:
       server with other code and Odoo regenerates the bundles on first request.
 
     Everything runs in one transaction together with the idempotence mark.
+    Odoo's own `neutralize` runs after this SQL, never before: it inserts a
+    dummy outgoing mail server, and the `UPDATE ir_mail_server` above would
+    archive it.
     """
     if env not in _ENVIRONMENTS:
         raise ValueError(f"unknown environment {env!r}: expected one of {_ENVIRONMENTS}")
@@ -142,6 +152,8 @@ def _script(
     db_user: str,
     domain: str,
     has_filestore: bool,
+    odoo_neutralize: str,
+    odoo_version: str,
     replace: bool = False,
     dump_format: str = "custom",
     mark: str = "",
@@ -218,8 +230,12 @@ def _script(
         f"{psql} -d {db} -v ON_ERROR_STOP=1 -1 -q -f - <<'{_SQL_HEREDOC}' || fail 1",
         sql.rstrip("\n"),
         _SQL_HEREDOC,
-        "}",
     ]
+    if runs_odoo_neutralize(env, odoo_version):
+        lines.append(f"{odoo_neutralize} -d {db} --logfile= < /dev/null || fail 1")
+    elif env == "stage":
+        lines.append(f'echo "{NEUTRALIZE_SKIPPED}" >&2')
+    lines.append("}")
     return "\n".join(lines) + "\n"
 
 
@@ -311,6 +327,7 @@ def docker_restore_script(
     source_db: str,
     db_name: str,
     db_user: str,
+    odoo_version: str,
     domain: str = "",
     has_filestore: bool = True,
     replace: bool = False,
@@ -322,6 +339,8 @@ def docker_restore_script(
         prefix="docker compose exec -T db",
         auth=f" -U {shlex.quote(db_user)}",
         filestore_runner="docker compose run --rm -T --no-deps -l traefik.enable=false --entrypoint sh web -c",
+        odoo_neutralize="docker compose run --rm -T --no-deps -l traefik.enable=false web odoo neutralize",
+        odoo_version=odoo_version,
         prologue=_docker_prologue(compose_dir, replace),
         seed_dir=seed_dir,
         env=env,
@@ -343,6 +362,7 @@ def native_restore_script(
     source_db: str,
     db_name: str,
     db_user: str,
+    odoo_version: str,
     domain: str = "",
     has_filestore: bool = True,
     replace: bool = False,
@@ -354,6 +374,8 @@ def native_restore_script(
         prefix="sudo -u postgres",
         auth="",
         filestore_runner="sudo -u odoo sh -c",
+        odoo_neutralize="sudo -u odoo odoo neutralize -c /etc/odoo/odoo.conf",
+        odoo_version=odoo_version,
         prologue=_native_prologue(replace),
         seed_dir=seed_dir,
         env=env,
