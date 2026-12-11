@@ -603,6 +603,7 @@ class NativeInstanceDeployer:
                 db_name=self.db_name,
                 db_user=self.db_user,
                 domain=self.cfg.get("domain", ""),
+                odoo_version=self.odoo_version,
                 has_filestore=has_filestore,
             ),
             run=lambda script, timeout: self._ssh_capture("bash -s", input=script, timeout=timeout),

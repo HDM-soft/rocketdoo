@@ -384,6 +384,7 @@ class DockerInstanceDeployer:
                 db_name=self.db_name,
                 db_user=self.db_user,
                 domain=self.cfg.get("domain", ""),
+                odoo_version=self.cfg.get("odoo_version", "17.0"),
                 has_filestore=has_filestore,
             ),
             run=lambda script, timeout: self._ssh_capture("bash -s", input=script, timeout=timeout),
