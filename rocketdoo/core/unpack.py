@@ -415,10 +415,14 @@ def _wait_for_postgres(db_container: str, report: ProgressCallback, max_wait: in
     database that never arrived -- the whole reason the ZIP was unpacked.
     60s was enough on an idle machine and not on a busy one; it was how the
     round-trip e2e failed on CI while passing four times in a row locally.
+
+    The probe goes over TCP: the image's entrypoint runs a temporary server
+    during initdb with `listen_addresses=''`, and a socket probe that hits it
+    passes seconds before that server shuts down and the real one starts.
     """
     report(f"Waiting for PostgreSQL to be ready (max {max_wait}s)...")
     for i in range(max_wait):
-        result = _probe(["docker", "exec", db_container, "pg_isready", "-U", "root"])
+        result = _probe(["docker", "exec", db_container, "pg_isready", "-h", "127.0.0.1", "-U", "root"])
         if result is None:
             report(f"Docker did not answer pg_isready within {_PROBE_TIMEOUT}s.", "warn")
             return False

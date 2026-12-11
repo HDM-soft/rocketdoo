@@ -622,7 +622,7 @@ class DockerInstanceDeployer:
                 f'cd "{self.remote_path}/{self.env}"\n'
                 "docker compose up -d db\n"
                 f"for _ in $(seq 1 {_DB_READY_RETRIES}); do\n"
-                f'  if docker compose exec -T db pg_isready -U "{self.db_user}" -q; then break; fi\n'
+                f'  if docker compose exec -T db pg_isready -h 127.0.0.1 -U "{self.db_user}" -q; then break; fi\n'
                 "  sleep 2\n"
                 "done\n"
                 # -d postgres, the database the compose asks the image to
