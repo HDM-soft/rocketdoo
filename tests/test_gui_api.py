@@ -1584,6 +1584,15 @@ class TestInstanceSeedDatabase:
         assert client.post("/api/instances/init", json=payload).json()["ok"] is True
         assert client.get("/api/instances").json()["instances"][0]["seed_database"] == "dev"
 
+    def test_an_unusable_remote_path_is_rejected_and_nothing_is_saved(self, client, project_dir):
+        body = client.post(
+            "/api/instances/init", json={"environments": {"stage": self._env(remote_path="/opt/mi odoo")}}
+        ).json()
+
+        assert body["ok"] is False
+        assert "remote_path" in body["error"]
+        assert not (project_dir / ".rkd" / "instance.yaml").exists()
+
     def test_an_environment_without_the_field_still_works(self, client):
         client.post("/api/instances/init", json={"environments": {"stage": self._env()}})
         assert client.get("/api/instances").json()["instances"][0]["seed_database"] == ""

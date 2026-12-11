@@ -4,6 +4,7 @@ Manages .rkd/instance.yaml for stage/prod deployments
 """
 
 import copy
+import posixpath
 import re
 import secrets
 import string
@@ -158,6 +159,19 @@ DB_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
 def invalid_identifiers(*names: str) -> list[str]:
     """The given names that PostgreSQL could not take as a plain identifier."""
     return [name for name in names if not DB_IDENTIFIER.fullmatch(name)]
+
+
+# remote_path is interpolated unquoted into remote shell commands. Restricting
+# it to an absolute path without spaces or shell metacharacters is what makes
+# that safe; the filesystem root is refused because deploys chown and rsync
+# --delete into it.
+REMOTE_PATH = re.compile(r"/[A-Za-z0-9._@+:/-]*")
+REMOTE_PATH_HINT = "An absolute path below / of letters, digits and . _ - / @ + :, without spaces."
+
+
+def invalid_remote_path(path: str) -> bool:
+    """Whether a remote_path could not be used unquoted in a remote command."""
+    return not REMOTE_PATH.fullmatch(path or "") or posixpath.normpath(path) in ("/", "//")
 
 
 def major_version(value) -> int:
@@ -433,10 +447,13 @@ class InstanceConfigManager:
 
         resources = self._wizard_resources(env, (known or {}).get("resources") or {})
 
-        if docker:
-            remote_path = Prompt.ask("Remote base path", default=f"/opt/odoo-{env}")
-        else:
-            remote_path = Prompt.ask("Remote addons path", default=NATIVE_ADDONS_PATH)
+        label, default = ("Remote base path", f"/opt/odoo-{env}") if docker else ("Remote addons path", NATIVE_ADDONS_PATH)
+        while True:
+            remote_path = Prompt.ask(label, default=default)
+            if not invalid_remote_path(remote_path):
+                break
+            console.print(f"[red]Not a usable remote path: {remote_path!r}[/red]")
+            console.print(f"[dim]{REMOTE_PATH_HINT}[/dim]")
 
         vps_cfg: dict = {"host": host, "port": port, "user": user, "auth_method": auth_method}
         if auth_method == "ssh_key":
