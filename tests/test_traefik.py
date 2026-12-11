@@ -698,3 +698,73 @@ class TestNetworkCreationIsReported:
 
         assert report["network_created"] is False
         assert ('Could not create network "traefik-public"', "warn") in messages
+
+
+class TestLongpollingFollowsWorkers:
+    @pytest.mark.parametrize(
+        ("conf", "workers"),
+        [
+            (None, 0),
+            ("[options]\n; workers = 4\n", 0),
+            ("[options]\nworkers = 2\n", 2),
+            ("[options]\nworkers = many\n", 0),
+            ("not an ini file", 0),
+        ],
+    )
+    def test_odoo_workers(self, tmp_path, conf, workers):
+        if conf is not None:
+            (tmp_path / "config").mkdir()
+            (tmp_path / "config" / "odoo.conf").write_text(conf)
+
+        assert core_traefik.odoo_workers(tmp_path) == workers
+
+    @pytest.mark.parametrize(
+        ("mode", "expected"),
+        [("local", {"demo": "demo-svc"}), ("production", {"demo-http": "demo-svc", "demo": "demo-svc"})],
+    )
+    def test_without_longpolling_there_is_no_8072_route(self, mode, expected):
+        rendered = render_override("demo", "demo.localhost", mode, longpolling=False)
+        routers, services = _routers_and_services(rendered)
+
+        assert routers == expected
+        assert services == {"demo-svc"}
+        assert "8072" not in rendered
+
+    @pytest.mark.parametrize(("workers", "routed"), [(None, False), (2, True)])
+    def test_enable_reads_workers_from_the_project(self, calls, traefik_project, workers, routed):
+        if workers is not None:
+            (traefik_project / "config").mkdir(exist_ok=True)
+            (traefik_project / "config" / "odoo.conf").write_text(f"[options]\nworkers = {workers}\n")
+        messages = []
+
+        core_traefik.enable(
+            traefik_project, mode="local", domain="demo.local", on_progress=lambda m, level="info": messages.append(m)
+        )
+
+        override = (traefik_project / "docker-compose.override.yml").read_text()
+        assert ("8072" in override) is routed
+        assert any("No workers" in m for m in messages) is not routed
+
+    def test_a_dot_in_the_project_name_does_not_split_the_router(self):
+        routers, services = _routers_and_services(render_override("mi.proyecto", "demo.localhost", "local"))
+
+        assert routers == {"mi_proyecto": "mi_proyecto-svc", "mi_proyecto-lp": "mi_proyecto-lp-svc"}
+        assert services == {"mi_proyecto-svc", "mi_proyecto-lp-svc"}
+
+    def test_a_domain_containing_the_lp_name_keeps_the_main_router(self):
+        rendered = render_override("app", "my.app-lp.local", "local", longpolling=False)
+        routers, _ = _routers_and_services(rendered)
+
+        assert routers == {"app": "app-svc"}
+        assert "routers.app.rule=Host(`my.app-lp.local`)" in rendered
+
+    def test_the_instance_deployer_uses_the_same_slug(self, tmp_path):
+        from rocketdoo.core.instance import deployer_docker
+        from tests.test_instance_seed import _docker_cfg
+
+        project = tmp_path / "mi.proyecto"
+        project.mkdir()
+        deployer = deployer_docker.DockerInstanceDeployer("stage", _docker_cfg(), project)
+
+        assert deployer.slug == core_traefik.router_slug(deployer.project_name)
+        assert "." not in deployer.slug
