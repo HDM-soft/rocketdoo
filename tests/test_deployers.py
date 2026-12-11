@@ -558,3 +558,16 @@ class TestRollbackIsReported:
 
         assert "No remote backup to restore" in result.message
         assert result.details["rollback"]["success"] is False
+
+
+@pytest.mark.parametrize(
+    ("name", "excluded"),
+    [(".env", True), ("prod.env", True), ("stage.env", True), ("prod.env.example", False), ("models.py", False)],
+)
+def test_env_files_never_reach_the_package(tmp_path, name, excluded):
+    packager = ModulePackager(tmp_path)
+    path = tmp_path / "my_module" / name
+    path.parent.mkdir()
+    path.write_text("SECRET=1")
+
+    assert packager.should_exclude(path) is excluded
