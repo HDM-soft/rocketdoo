@@ -360,7 +360,7 @@ def _create_zip(
             if rel in excluded_rel or set(rel.parts) & excluded:
                 continue
             if _matches_secret(rel.as_posix(), excluded_paths):
-                if item.is_file():
+                if item.is_file() or item.is_symlink():
                     excluded_secrets.append(rel.as_posix())
                 continue
             if _matches_secret(rel.as_posix(), state_paths):
