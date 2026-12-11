@@ -13,6 +13,7 @@ from pathlib import Path
 from rich.console import Console
 
 from rocketdoo.cli_output import console_progress, print_checks
+from rocketdoo.core import history
 from rocketdoo.core.odoo_db import db_container, dump_database, dump_filestore
 from rocketdoo.core.project_info import read_docker_compose
 
@@ -32,6 +33,26 @@ RunScript = Callable[[str, int], tuple[int, str, str]]
 
 _STATE_TIMEOUT = 600
 _RESTORE_TIMEOUT = 7200
+
+
+def record_run(deployer, kind: str, target_type: str, call: Callable[[], bool], *, source: str = "") -> bool:
+    """Run `call` and append one line to the deploy history, whatever its outcome."""
+    entry = {"kind": kind, "target": deployer.env, "target_type": target_type, "host": deployer.host}
+    if source:
+        entry["source"] = source
+    with history.recording(deployer.project_path, entry):
+        try:
+            ok = call()
+            entry["outcome"] = "success" if ok else "failed"
+            return ok
+        finally:
+            if entry["outcome"] != "success":
+                if kind == "instance":
+                    entry["failed_step"] = deployer.step
+                try:
+                    entry["blocking"] = [c["name"] for c in preflight.blocking(deployer.checks)]
+                except Exception:
+                    entry["blocking"] = []
 
 
 def seed_dir(env: str) -> str:

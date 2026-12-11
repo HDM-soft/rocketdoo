@@ -40,7 +40,7 @@ from .db_seed import SEEDED_MARK, native_restore_script, native_state_script
 from .enterprise import branch, clone_script
 from .gitman_remote import GITMAN_DIR, install_script
 from .secrets_store import ADMIN_LOGIN_PASSWD, ADMIN_PASSWD, PG_PASS, load, random_password, save
-from .seeding import run_import, seed, seed_dir
+from .seeding import record_run, run_import, seed, seed_dir
 from .ssh_utils import build_rsync_cmd, build_ssh_cmd, ensure_dirs_command, resolve_auth
 
 console = Console()
@@ -91,14 +91,21 @@ class NativeInstanceDeployer:
         self.db_name = env_config.get("db_name") or self.db_user
         self.seed_database = env_config.get("seed_database", "")
         self.checks: list[dict] = []
+        self.step = ""
         self._warnings: list[dict] = []
 
     # ─── public API ──────────────────────────────────────────────────────────
 
     def deploy(self, dry_run: bool = False) -> bool:
         """Run full native deployment. Returns True on success."""
+        if dry_run:
+            return self._deploy(dry_run)
+        return record_run(self, "instance", "native", lambda: self._deploy(dry_run))
+
+    def _deploy(self, dry_run: bool) -> bool:
         console.print(f"\n[bold cyan]Native deploy {self.env.upper()} → {self.host}[/bold cyan]\n")
 
+        self.step = "pre-flight"
         if not self._preflight():
             return False
 
@@ -113,6 +120,7 @@ class NativeInstanceDeployer:
             return True
 
         for label, fn in self._steps():
+            self.step = label
             console.print(f"[dim]{label}...[/dim]")
             if not fn():
                 console.print(f"[red]✗ Failed: {label}[/red]")
@@ -625,6 +633,17 @@ class NativeInstanceDeployer:
         dry_run: bool = False,
     ) -> bool:
         """Replace this environment's database with another environment's or a file's."""
+        if dry_run:
+            return self._import(source_env, source_cfg, file, dry_run)
+        return record_run(
+            self,
+            "import-db",
+            "native",
+            lambda: self._import(source_env, source_cfg, file, dry_run),
+            source=source_env or (file.name if file else ""),
+        )
+
+    def _import(self, source_env: str, source_cfg: dict | None, file: Path | None, dry_run: bool) -> bool:
         console.print(f"\n[bold cyan]Importing a database into {self.env.upper()} on {self.host}[/bold cyan]\n")
         ok, self.checks = run_import(
             env=self.env,
