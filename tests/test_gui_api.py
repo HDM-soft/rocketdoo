@@ -1818,10 +1818,11 @@ class TestTheDeployRunEndpoint:
         seen = {}
         original = vps.VPSDeployer.__init__
 
-        def _init(self, target_name, config, project_path):
+        def _init(self, target_name, config, project_path, **kwargs):
             seen["backup"] = config.get("backup")
             seen["validations"] = config.get("validations")
-            original(self, target_name, config, project_path)
+            seen["deploy_config"] = kwargs.get("deploy_config")
+            original(self, target_name, config, project_path, **kwargs)
 
         monkeypatch.setattr(vps.VPSDeployer, "__init__", _init)
         monkeypatch.setattr(vps.VPSDeployer, "execute", lambda self, m: DeploymentResult(success=True, message="ok"))
@@ -1830,6 +1831,28 @@ class TestTheDeployRunEndpoint:
 
         assert seen["backup"] == {"enabled": False}
         assert seen["validations"] == {}
+
+    def test_the_whole_yaml_reaches_the_deployer(self, project, monkeypatch):
+        import yaml
+
+        from rocketdoo.core.deploy import vps
+        from rocketdoo.core.deploy.base import DeploymentResult
+
+        self.key.write_text("private")
+        yaml_config = yaml.safe_load((project / ".rkd" / "deploy.yaml").read_text())
+        seen = {}
+        original = vps.VPSDeployer.__init__
+
+        def _init(self, target_name, config, project_path, **kwargs):
+            seen["deploy_config"] = kwargs.get("deploy_config")
+            original(self, target_name, config, project_path, **kwargs)
+
+        monkeypatch.setattr(vps.VPSDeployer, "__init__", _init)
+        monkeypatch.setattr(vps.VPSDeployer, "execute", lambda self, m: DeploymentResult(success=True, message="ok"))
+
+        self._run(dry_run=False)
+
+        assert seen["deploy_config"] == yaml_config
 
     def test_an_unknown_target_is_named(self, project):
         answer = self._run(target="nope", dry_run=True)
