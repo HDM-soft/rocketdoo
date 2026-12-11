@@ -38,7 +38,7 @@ from .db_seed import SEEDED_MARK, docker_restore_script, docker_state_script
 from .enterprise import branch, clone_script
 from .gitman_remote import GITMAN_DIR
 from .secrets_store import ADMIN_LOGIN_PASSWD, ADMIN_PASSWD, PG_PASS, load, random_password, save
-from .seeding import run_import, seed, seed_dir
+from .seeding import record_run, run_import, seed, seed_dir
 from .ssh_utils import build_rsync_cmd, build_ssh_cmd, ensure_dirs_command, resolve_auth
 
 console = Console()
@@ -94,14 +94,21 @@ class DockerInstanceDeployer:
         self.project_name = self._detect_project_name()
         self.slug = router_slug(self.project_name)
         self.checks: list[dict] = []
+        self.step = ""
         self._warnings: list[dict] = []
 
     # ─── public API ──────────────────────────────────────────────────────────
 
     def deploy(self, dry_run: bool = False) -> bool:
         """Run full deployment. Returns True on success."""
+        if dry_run:
+            return self._deploy(dry_run)
+        return record_run(self, "instance", "docker", lambda: self._deploy(dry_run))
+
+    def _deploy(self, dry_run: bool) -> bool:
         console.print(f"\n[bold cyan]Deploying {self.env.upper()} to {self.host}[/bold cyan]\n")
 
+        self.step = "pre-flight"
         if not self._preflight():
             return False
 
@@ -114,6 +121,7 @@ class DockerInstanceDeployer:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
 
+            self.step = "render"
             console.print("[dim]Step 1/7 — Rendering configuration files...[/dim]")
             self._render_templates(tmp_path, dry_run=dry_run)
             console.print("[green]✓[/green] Configuration files rendered")
@@ -133,31 +141,37 @@ class DockerInstanceDeployer:
                     )
                 return True
 
+            self.step = "prepare remote"
             console.print("[dim]Step 2/7 — Preparing remote directory...[/dim]")
             if not self._prepare_remote():
                 return False
             console.print("[green]✓[/green] Remote directory ready")
 
+            self.step = "transfer"
             console.print("[dim]Step 3/7 — Transferring files...[/dim]")
             if not self._transfer(tmp_path):
                 return False
             console.print("[green]✓[/green] Files transferred")
 
+            self.step = "build"
             console.print("[dim]Step 4/7 — Building Docker image (this may take a while)...[/dim]")
             if not self._build():
                 return False
             console.print("[green]✓[/green] Image built")
 
+            self.step = "database"
             console.print(f"[dim]Step 5/7 — Ensuring database {self.db_name}...[/dim]")
             if not self._ensure_database():
                 return False
             console.print("[green]✓[/green] Database ready")
 
+            self.step = "start"
             console.print("[dim]Step 6/7 — Starting services...[/dim]")
             if not self._start():
                 return False
             console.print("[green]✓[/green] Services started")
 
+            self.step = "verify"
             console.print("[dim]Step 7/7 — Verifying Odoo answers...[/dim]")
             if not self._verify_odoo_answers():
                 console.print("[red]✗ Odoo did not answer after the deploy[/red]")
@@ -406,6 +420,17 @@ class DockerInstanceDeployer:
         dry_run: bool = False,
     ) -> bool:
         """Replace this environment's database with another environment's or a file's."""
+        if dry_run:
+            return self._import(source_env, source_cfg, file, dry_run)
+        return record_run(
+            self,
+            "import-db",
+            "docker",
+            lambda: self._import(source_env, source_cfg, file, dry_run),
+            source=source_env or (file.name if file else ""),
+        )
+
+    def _import(self, source_env: str, source_cfg: dict | None, file: Path | None, dry_run: bool) -> bool:
         console.print(f"\n[bold cyan]Importing a database into {self.env.upper()} on {self.host}[/bold cyan]\n")
         ok, self.checks = run_import(
             env=self.env,

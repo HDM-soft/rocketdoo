@@ -6,6 +6,8 @@ warning for warn), so moving a command's body into core/ does not change
 what the terminal shows. Lives here, not in core/, because it imports rich.
 """
 
+from datetime import datetime
+
 from rich.console import Console
 from rich.markup import escape
 
@@ -45,3 +47,18 @@ def print_checks(console: Console, checks: list[dict]) -> None:
         console.print(f"[{style}]{mark}[/{style}] {escape(check['name'])}: {escape(check['detail'])}")
         if check["hint"] and style != "green":
             console.print(f"    [dim]{escape(check['hint'])}[/dim]")
+
+
+OUTCOME_STYLES = {"success": "green", "partial": "yellow", "failed": "red", "cancelled": "yellow"}
+
+
+def format_when(started_at) -> str:
+    try:
+        return datetime.fromisoformat(started_at).astimezone().strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError):
+        return "-"
+
+
+def format_outcome(outcome: str) -> str:
+    style = OUTCOME_STYLES.get(outcome, "white")
+    return f"[{style}]{outcome}[/{style}]"

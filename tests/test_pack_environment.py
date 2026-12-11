@@ -1410,6 +1410,18 @@ class TestTheSendersBackupHistoryStaysHome:
         with zipfile.ZipFile(output) as zf:
             assert not [n for n in zf.namelist() if "deploy_backups" in n]
 
+    def test_deploy_history_and_log_do_not_travel(self, packable_project):
+        (packable_project / ".rkd").mkdir(exist_ok=True)
+        for name in ("history.jsonl", "deploy.log"):
+            (packable_project / ".rkd" / name).write_text("{}\n")
+        output = packable_project / "compartido.zip"
+
+        report = core_pack.pack(packable_project, include_db=False, output=output)
+
+        with zipfile.ZipFile(output) as zf:
+            assert not [n for n in zf.namelist() if n.endswith(("history.jsonl", "deploy.log"))]
+        assert {".rkd/history.jsonl", ".rkd/deploy.log"} <= {str(p) for p in report["secrets_excluded"]}
+
     def test_they_are_not_reported_as_secrets(self, packable_project):
         """Nothing was withheld from the receiver: they are the sender's own
         copies of code the ZIP already carries."""

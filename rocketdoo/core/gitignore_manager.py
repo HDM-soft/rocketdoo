@@ -23,6 +23,8 @@ SENSITIVE_ENTRIES = [
     ("*.env", "environment variables: API keys and passwords read at runtime"),
     (".rkd/instance.yaml", "deployment config with admin_passwd"),
     (".rkd/deploy.yaml", "deploy targets with VPS host, user and SSH key path"),
+    (".rkd/history.jsonl", "deploy history with hosts, targets and commits"),
+    (".rkd/deploy.log", "deploy output with hosts and remote command errors"),
     ("config/odoo.conf", "Odoo config with admin_passwd"),
     ("traefik/certs/acme.json", "Let's Encrypt account key and issued certificates"),
 ]

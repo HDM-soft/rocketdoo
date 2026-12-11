@@ -8,9 +8,13 @@ from pathlib import Path
 import click
 from rich import box
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Confirm
 from rich.table import Table
+
+from rocketdoo.cli_output import format_outcome, format_when
+from rocketdoo.core import history
 
 console = Console()
 
@@ -282,6 +286,37 @@ def list_targets(ctx):
     """
     # Alias for 'deploy config'
     ctx.invoke(deploy_config)
+
+
+@deploy.command(name="history")
+@click.option("--limit", "-n", default=20, show_default=True, help="Entries to show (0 = all)")
+@click.option("--target", "-t", help="Only this target or environment")
+def deploy_history(limit, target):
+    """
+    Show the recorded deployments, newest first
+
+    Covers module deploys, instance deploys and database imports.
+    """
+    entries = history.read(Path.cwd(), limit=limit or None, target=target)
+    if not entries:
+        console.print("No deployments recorded yet.")
+        return
+
+    table = Table(box=box.SIMPLE)
+    for column in ("When", "Kind", "Target", "Outcome", "Modules", "Commit", "Message"):
+        table.add_column(column)
+    for entry in entries:
+        modules = entry.get("modules")
+        table.add_row(
+            format_when(entry.get("started_at")),
+            escape(str(entry.get("kind", ""))),
+            escape(str(entry.get("target", ""))),
+            format_outcome(str(entry.get("outcome", ""))),
+            str(len(modules)) if isinstance(modules, list) else "-",
+            str(entry.get("commit", ""))[:8] or "-",
+            escape(str(entry.get("message", ""))),
+        )
+    console.print(table)
 
 
 @deploy.command(name="run")

@@ -56,6 +56,7 @@ todo esto. CORS es una política que **solo respetan los navegadores**; un scrip
 | Variables de entorno del propio usuario | `.env` en cualquier parte del proyecto, en claro | gitignored por el template generado; excluido de `rkd pack` desde 3.10.0 (#253). `*.env.example` sí viaja |
 | Clave SSH privada (build de imagen) | copiada a `.ssh/<clave>` dentro del contexto de build | gitignored (`.ssh/` en `SENSITIVE_ENTRIES`) |
 | `SSHPASS` (autenticación por password a un VPS) | variable de entorno del subproceso `sshpass`, nunca en disco | vive solo en memoria del proceso hijo (desde 3.2.1) |
+| Historial de deploys (`.rkd/history.jsonl`) y log (`.rkd/deploy.log`) | host, target, commit, módulos y mensajes de error; modo 600; sin logs ni `detail` de chequeos | gitignored y excluidos de `rkd pack` desde 3.22.0 (#141). La redacción de URLs con credenciales y de `password=`/`token=`/`secret=`/`api_key=` es heurística: un secreto con otra forma pasaría |
 | Token de sesión de la GUI | memoria del proceso `rkd gui` (`app.state.rkd_token`) | efímero, no se persiste en disco |
 
 `rkd scaffold`/`rkd init` generan un `.gitignore` que cubre las rutas marcadas "gitignored"
