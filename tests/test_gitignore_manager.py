@@ -124,3 +124,17 @@ class TestThePatternThatWouldSwallowItsOwnExample:
 
         assert "!*.env.example" not in entries
         assert "*.env" in entries
+
+
+class TestNegationsForRulesTheUserWrote:
+    def test_a_hand_written_env_rule_gets_its_example_negation(self, tmp_path):
+        (tmp_path / ".gitignore").write_text("\n".join(SENSITIVE) + "\n")
+
+        assert ensure_gitignore(tmp_path) == ("appended", ["!*.env.example"])
+        assert "!*.env.example" in _entries(tmp_path / ".gitignore")
+        assert ensure_gitignore(tmp_path) == ("ok", [])
+
+    def test_a_present_negation_is_not_written_twice(self, tmp_path):
+        (tmp_path / ".gitignore").write_text("\n".join(SENSITIVE) + "\n!*.env.example\n")
+
+        assert ensure_gitignore(tmp_path) == ("ok", [])

@@ -406,9 +406,9 @@ def deploy_run(ctx, target, module, dry_run, skip_backup, skip_validation, yes):
     target_type = target_config.get("type")
 
     if target_type == "vps":
-        deployer = VPSDeployer(target, target_config, project_path)
+        deployer = VPSDeployer(target, target_config, project_path, deploy_config=config)
     elif target_type == "odoo-sh":
-        deployer = OdooSHDeployer(target, target_config, project_path)
+        deployer = OdooSHDeployer(target, target_config, project_path, deploy_config=config)
     else:
         console.print(f"\n[red]❌ Unknown target type: {target_type}[/red]\n")
         return

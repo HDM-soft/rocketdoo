@@ -3,12 +3,11 @@ RocketDoo Deploy - Odoo.sh Deployer
 Deploys Odoo modules to Odoo.sh platform via Git
 """
 
-import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
@@ -37,7 +36,7 @@ class OdooSHDeployer(BaseDeployer):
     3. Optionally waits for build completion
     """
 
-    def __init__(self, target_name: str, config: Dict, project_path: Path):
+    def __init__(self, target_name: str, config: Dict, project_path: Path, deploy_config: Optional[Dict] = None):
         """
         Initialize Odoo.sh deployer
 
@@ -45,8 +44,9 @@ class OdooSHDeployer(BaseDeployer):
             target_name: Name of the target
             config: Odoo.sh configuration from deploy.yaml
             project_path: Root path of the project
+            deploy_config: Whole deploy.yaml, used for sections the target does not declare
         """
-        super().__init__(target_name, config, project_path)
+        super().__init__(target_name, config, project_path, deploy_config)
 
         # Extract Odoo.sh config
         self.odoo_sh_config = config.get("odoo_sh", {})
@@ -60,11 +60,12 @@ class OdooSHDeployer(BaseDeployer):
         self.post_deploy_config = config.get("post_deploy", {})
 
         # Module packager
-        exclude_patterns = config.get("modules", {}).get("exclude_patterns", [])
+        exclude_patterns = self._section("modules").get("exclude_patterns", [])
         self.packager = ModulePackager(project_path, exclude_patterns)
 
         # Temporary repository path
         self.temp_repo = None
+        self._pushed_sha: Optional[str] = None
 
     def validate_config(self) -> List[str]:
         """
@@ -264,6 +265,7 @@ class OdooSHDeployer(BaseDeployer):
                 return DeploymentResult(success=False, message=f"Failed to commit: {result.stderr}")
 
             self.log("✓ Changes committed", "success")
+            sha = self._run_git_command(["rev-parse", "HEAD"]).stdout.strip()
 
             # Push to Odoo.sh
             self.log(f"Pushing to Odoo.sh (branch: {self.branch})...", "info")
@@ -272,6 +274,7 @@ class OdooSHDeployer(BaseDeployer):
             if result.returncode != 0:
                 return DeploymentResult(success=False, message=f"Failed to push: {result.stderr}")
 
+            self._pushed_sha = sha
             self.log("✓ Pushed to Odoo.sh", "success")
 
             return DeploymentResult(
@@ -352,10 +355,6 @@ class OdooSHDeployer(BaseDeployer):
                     timeout=300,
                 )
 
-                # Change to repo directory BEFORE checking result
-                if self.temp_repo.exists():
-                    os.chdir(self.temp_repo)
-
                 if result.returncode != 0:
                     # Branch might not exist, clone default and create branch
                     self.log(f"Branch '{self.branch}' not found, creating new branch...", "warning")
@@ -370,20 +369,16 @@ class OdooSHDeployer(BaseDeployer):
                         return False
 
                     # Create and checkout new branch
-                    os.chdir(self.temp_repo)
                     result = self._run_git_command(["checkout", "-b", self.branch])
                     if result.returncode != 0:
                         self.log(f"Failed to create branch: {result.stderr}", "error")
                         return False
-                else:
-                    os.chdir(self.temp_repo)
 
                 self.log("✓ Repository ready", "success")
                 return True
             else:
                 # Initialize new repository (API mode)
                 self.log("Initializing new repository...", "info")
-                os.chdir(self.temp_repo)
 
                 # Init repo
                 result = self._run_git_command(["init"])
@@ -461,11 +456,15 @@ class OdooSHDeployer(BaseDeployer):
 
     def rollback(self) -> DeploymentResult:
         """
-        Rollback by reverting the last commit and pushing
+        Rollback by reverting the commit this deployer pushed
 
         Returns:
             DeploymentResult
         """
+        if not self._pushed_sha:
+            self.log("Nothing to revert: no commit reached Odoo.sh", "info")
+            return DeploymentResult(success=True, message="Remote branch was not modified")
+
         try:
             self.log("Initiating rollback on Odoo.sh...", "warning")
 
@@ -484,11 +483,10 @@ class OdooSHDeployer(BaseDeployer):
                 if result.returncode != 0:
                     return DeploymentResult(success=False, message=f"Failed to clone for rollback: {result.stderr}")
 
-                os.chdir(temp_repo)
-
-                # Revert last commit
-                self.log("Reverting last commit...", "info")
-                result = subprocess.run(["git", "revert", "--no-edit", "HEAD"], capture_output=True, text=True, cwd=temp_repo)
+                self.log(f"Reverting commit {self._pushed_sha}...", "info")
+                result = subprocess.run(
+                    ["git", "revert", "--no-edit", self._pushed_sha], capture_output=True, text=True, cwd=temp_repo
+                )
 
                 if result.returncode != 0:
                     return DeploymentResult(success=False, message=f"Failed to revert: {result.stderr}")

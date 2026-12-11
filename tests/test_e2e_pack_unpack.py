@@ -42,7 +42,7 @@ def _wait_for_postgres(root, max_wait=60):
     flaky race, not a real assertion about the restore chain.
     """
     for _ in range(max_wait):
-        result = _compose(root, "exec", "-T", "db", "pg_isready", "-U", "root", timeout=15, check=False)
+        result = _compose(root, "exec", "-T", "db", "pg_isready", "-h", "127.0.0.1", "-U", "root", timeout=15, check=False)
         if result.returncode == 0:
             return
         time.sleep(1)

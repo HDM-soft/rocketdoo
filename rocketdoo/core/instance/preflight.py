@@ -22,8 +22,10 @@ from .config_manager import (
     DEBIAN_PG_SHARED_BUFFERS,
     DEFAULT_GITMAN_FILE,
     PG_PROFILES,
+    REMOTE_PATH_HINT,
     InstanceConfigManager,
     invalid_identifiers,
+    invalid_remote_path,
     major_version,
     resources_for,
 )
@@ -72,6 +74,7 @@ def local_facts(project_root: Path, cfg: dict, *, env: str) -> dict:
         "build_needs_ssh": build_needs_ssh(root, cfg),
         "key_file": None if key is None else os.path.exists(resolve_key_path(key)),
         "invalid_identifiers": invalid_identifiers(cfg.get("db_user", ""), cfg.get("db_name", "")),
+        "invalid_remote_path": cfg.get("remote_path", "") if invalid_remote_path(cfg.get("remote_path", "")) else "",
         "native_host_clash": _sibling_native_hosts(root, env, cfg),
     }
     if cfg.get("seed_database"):
@@ -587,7 +590,8 @@ def _local_checks(cfg: dict, local: dict) -> list[Check]:
             not invalid,
             "db_user and db_name are valid" if not invalid else f"not a valid PostgreSQL identifier: {', '.join(invalid)}",
             "Up to 63 letters, digits and underscores, not starting with a digit.",
-        )
+        ),
+        _remote_path_check([local.get("invalid_remote_path", "")]),
     ]
     clash = local.get("native_host_clash", [])
     if cfg.get("type") == "native":
@@ -697,6 +701,17 @@ def _gib(kb: int) -> str:
     return f"{kb / (1024 * 1024):.1f} GiB"
 
 
+def _remote_path_check(paths: list[str]) -> Check:
+    bad = [path for path in paths if path]
+    return _check(
+        "remote path syntax",
+        "block",
+        not bad,
+        "remote_path is usable in a remote command" if not bad else f"remote_path not usable: {', '.join(map(repr, bad))}",
+        REMOTE_PATH_HINT,
+    )
+
+
 def _import_local_checks(dest: dict, source: dict | None, file_facts: dict | None) -> list[Check]:
     names = [dest["db_user"], dest["db_name"], *([source["db_name"]] if source else [])]
     invalid = invalid_identifiers(*names)
@@ -707,7 +722,8 @@ def _import_local_checks(dest: dict, source: dict | None, file_facts: dict | Non
             not invalid,
             "db_user and db_name are valid" if not invalid else f"not a valid PostgreSQL identifier: {', '.join(invalid)}",
             "Up to 63 letters, digits and underscores, not starting with a digit.",
-        )
+        ),
+        _remote_path_check([end["dir"] for end in (dest, source) if end and end["dir"] and invalid_remote_path(end["dir"])]),
     ]
     if source:
         same_host = dest["host"] == source["host"]

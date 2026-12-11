@@ -207,6 +207,46 @@ class TestRunCompose:
         with pytest.raises(subprocess.CalledProcessError):
             compose.run_compose("up", "-d", "--build", check=True)
 
+    def test_the_default_timeout_is_sixty_seconds(self, monkeypatch):
+        seen = {}
+
+        def _run(cmd, **kw):
+            seen.update(kw)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        monkeypatch.setattr(compose.subprocess, "run", _run)
+        compose.run_compose("restart")
+        assert seen["timeout"] == 60
+
+    def test_timeout_none_reaches_subprocess(self, monkeypatch):
+        seen = {}
+
+        def _run(cmd, **kw):
+            seen.update(kw)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        monkeypatch.setattr(compose.subprocess, "run", _run)
+        compose.run_compose("up", "-d", timeout=None)
+        assert "timeout" in seen and seen["timeout"] is None
+
+    def test_a_timeout_returns_124_and_logs_a_warning(self, monkeypatch, caplog):
+        def _run(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, 60)
+
+        monkeypatch.setattr(compose.subprocess, "run", _run)
+        with caplog.at_level("WARNING", logger=compose.__name__):
+            assert compose.run_compose("up", "-d") == compose.TIMEOUT_EXIT == 124
+        assert any(r.levelname == "WARNING" and "docker compose up" in r.getMessage() for r in caplog.records)
+
+    def test_a_timeout_with_check_raises_called_process_error(self, monkeypatch):
+        def _run(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, 60)
+
+        monkeypatch.setattr(compose.subprocess, "run", _run)
+        with pytest.raises(subprocess.CalledProcessError) as exc:
+            compose.run_compose("up", check=True)
+        assert exc.value.returncode == 124
+
 
 class TestRunComposeResult:
     def _patch(self, monkeypatch, result):

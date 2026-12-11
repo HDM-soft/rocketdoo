@@ -7,9 +7,14 @@ with slightly different file-name lists and error handling. They live here so
 """
 
 import json
+import logging
 import shutil
 import subprocess
 from pathlib import Path
+
+_log = logging.getLogger(__name__)
+
+TIMEOUT_EXIT = 124
 
 # Ordered by precedence, matching what Docker Compose itself looks for.
 COMPOSE_NAMES = (
@@ -30,19 +35,34 @@ def compose_path(base: Path | None = None) -> Path | None:
     return None
 
 
-def run_compose(*args: str, cwd: Path | None = None, check: bool = False) -> int:
+def run_compose(*args: str, cwd: Path | None = None, check: bool = False, timeout: int | None = 60) -> int:
     """Run `docker compose <args>`, inheriting stdio, and return its exit code.
 
     `check=True` raises `CalledProcessError` on a non-zero exit instead of
     returning it, for callers (`build --rebuild`) that treat a failed build as
     a raised exception rather than a silent success.
 
+    `timeout` caps the call so a hung daemon cannot hold a GUI worker thread
+    forever; the CLI and any command that legitimately pulls or builds pass
+    `timeout=None`. On expiry the `docker` CLI is killed, a warning is logged
+    and `TIMEOUT_EXIT` is returned (or raised as `CalledProcessError` with
+    `check`). The compose plugin is a separate process and may outlive it:
+    the timeout frees the caller, it does not guarantee the daemon-side work
+    stopped.
+
     `cwd` stays a `Path` in both branches (an explicit `cwd` used to be cast
     to `str` here while the default fell through as a `Path`), so a caller
     that always passes `cwd` explicitly (RF1.1) does not observe a type
     change depending on whether the value happens to equal the process cwd.
     """
-    result = subprocess.run(["docker", "compose", *args], cwd=Path(cwd) if cwd else Path.cwd(), check=check)
+    argv = ["docker", "compose", *args]
+    try:
+        result = subprocess.run(argv, cwd=Path(cwd) if cwd else Path.cwd(), check=check, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _log.warning("%s timed out after %ss; the compose plugin may still be running", " ".join(argv), timeout)
+        if check:
+            raise subprocess.CalledProcessError(TIMEOUT_EXIT, argv) from exc
+        return TIMEOUT_EXIT
     return result.returncode
 
 

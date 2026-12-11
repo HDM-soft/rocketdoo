@@ -453,14 +453,13 @@ def enable(
             conf.write_text(after)
             conf_updated = True
 
-    started = run_compose("up", "-d", "mailpit", cwd=root) == 0
+    started = run_compose("up", "-d", "mailpit", cwd=root, timeout=None) == 0
 
     mail_server_report = _apply_mail_server(enable=True, db=db, compose_data=read_docker_compose(root))
 
     restarted = False
     if restart_web and container_running(_WEB_SERVICE, cwd=root):
-        run_compose("restart", _WEB_SERVICE, cwd=root)
-        restarted = True
+        restarted = run_compose("restart", _WEB_SERVICE, cwd=root) == 0
 
     return {
         "changed": True,
@@ -523,8 +522,7 @@ def disable(
 
     restarted = False
     if restart_web and container_running(_WEB_SERVICE, cwd=root):
-        run_compose("restart", _WEB_SERVICE, cwd=root)
-        restarted = True
+        restarted = run_compose("restart", _WEB_SERVICE, cwd=root) == 0
 
     return {
         "changed": True,

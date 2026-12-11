@@ -50,7 +50,7 @@ def up(detached, extra_args):
         args.append("-d")
     if extra_args:
         args.extend(extra_args)
-    run_compose(*args)
+    run_compose(*args, timeout=None)
 
 
 # ==============================
@@ -68,7 +68,7 @@ def restart(timeout, services):
         args.extend(["-t", str(timeout)])
     if services:
         args.extend(services)
-    run_compose(*args)
+    run_compose(*args, timeout=None)
 
 
 # ==============================
@@ -85,7 +85,7 @@ def down(volumes, extra_args):
         args.append("-v")
     if extra_args:
         args.extend(extra_args)
-    run_compose(*args)
+    run_compose(*args, timeout=None)
 
 
 # ==============================
@@ -95,7 +95,7 @@ def down(volumes, extra_args):
 def status():
     """Equivalent to: docker compose ps"""
     ensure_docker_installed()
-    run_compose("ps")
+    run_compose("ps", timeout=None)
 
 
 # ==============================
@@ -105,7 +105,7 @@ def status():
 def stop():
     """Equivalent to: docker compose stop"""
     ensure_docker_installed()
-    run_compose("stop")
+    run_compose("stop", timeout=None)
 
 
 # ==============================
@@ -115,7 +115,7 @@ def stop():
 def pause():
     """Equivalent to: docker compose pause"""
     ensure_docker_installed()
-    run_compose("pause")
+    run_compose("pause", timeout=None)
 
 
 # ==============================
@@ -169,7 +169,7 @@ def build(tag, rebuild):
         args = ["up", "-d", "--build"]
         click.echo("🔄 Rebuilding and restarting containers...")
         click.echo(f"🚀 Executing: docker compose {' '.join(args)}")
-        run_compose(*args, check=True)
+        run_compose(*args, check=True, timeout=None)
     else:
         # Standard docker build
         command = ["docker", "build"]

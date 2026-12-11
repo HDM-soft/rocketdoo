@@ -79,7 +79,7 @@ services:
     networks:
       - stage-internal
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U odoo"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U odoo"]
       interval: 10s
       timeout: 5s
       retries: 5
