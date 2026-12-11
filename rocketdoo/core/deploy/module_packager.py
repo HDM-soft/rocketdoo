@@ -51,6 +51,7 @@ class ModulePackager:
             ".idea",
             "node_modules",
             ".env",
+            "*.env",
             "*.local",
         ]
 
