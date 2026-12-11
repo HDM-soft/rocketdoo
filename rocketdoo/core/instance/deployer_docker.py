@@ -22,6 +22,7 @@ from rocketdoo.cli_output import print_checks
 from rocketdoo.core import addons_path as local_addons
 from rocketdoo.core.gitman_config import gitman_module_paths, gitman_ssh_hosts
 from rocketdoo.core.traefik import NETWORK as TRAEFIK_NETWORK
+from rocketdoo.core.traefik import router_slug
 
 from . import preflight
 from .config_manager import (
@@ -91,7 +92,7 @@ class DockerInstanceDeployer:
 
         self.pg = PG_PROFILES.get(env_config.get("pg_profile"), PG_PROFILES["small"])
         self.project_name = self._detect_project_name()
-        self.slug = self.project_name.replace("-", "_").replace(" ", "_")
+        self.slug = router_slug(self.project_name)
         self.checks: list[dict] = []
         self._warnings: list[dict] = []
 
