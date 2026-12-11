@@ -1820,3 +1820,62 @@ class TestTheFinalPanelDoesNotClaimARestoreThatDidNotHappen:
         output = " ".join(result.output.split())
         assert "Environment is ready" in output
         assert "database was not restored" not in output
+
+
+class TestDockerProbesAreBounded:
+    @pytest.fixture
+    def hung(self, monkeypatch):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(kwargs)
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+
+        monkeypatch.setattr(core_unpack.subprocess, "run", fake_run)
+        monkeypatch.setattr(core_unpack.time, "sleep", lambda *_a: None)
+        return calls
+
+    def test_waiting_for_postgres_gives_up_after_one_probe(self, hung):
+        messages = []
+
+        assert core_unpack._wait_for_postgres("db", lambda m, level="info": messages.append(level)) is False
+        assert len(hung) == 1
+        assert hung[0]["timeout"] == 10
+        assert "warn" in messages
+
+    def test_initialising_the_volume_still_stops_web(self, hung, monkeypatch, project_dir):
+        stopped = []
+        monkeypatch.setattr(core_unpack, "run_compose_result", lambda *a, **k: stopped.append(a) or {"ok": True})
+
+        assert core_unpack._init_odoo_volume(project_dir, "web", lambda *_a: None) is False
+        assert len(hung) == 1
+        assert ("stop", "web") in stopped
+
+    def test_the_logs_tail_is_empty(self, hung):
+        assert core_unpack._capture_logs_tail("web") == []
+        assert hung[0]["timeout"] == 30
+
+    def test_clearing_assets_warns(self, hung):
+        levels = []
+
+        core_unpack._clear_generated_assets("db", "demo", lambda m, level="info": levels.append(level))
+
+        assert levels[-1] == "warn"
+        assert hung[0]["timeout"] == 30
+
+    def test_the_running_check_is_bounded_and_reads_false(self, hung):
+        assert core_unpack._is_container_running("web") is False
+        assert hung[0]["timeout"] == 10
+
+
+def test_launching_the_environment_has_no_timeout(monkeypatch, project_dir):
+    seen = []
+
+    def fake_run_compose(*args, **kwargs):
+        seen.append(kwargs)
+        return 0
+
+    monkeypatch.setattr(core_unpack, "run_compose", fake_run_compose)
+
+    assert core_unpack._launch_environment(project_dir, True, lambda *_a: None) is True
+    assert "timeout" in seen[0] and seen[0]["timeout"] is None

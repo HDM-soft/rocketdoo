@@ -17,7 +17,7 @@ def docker_up():
     # another one's addons_path (#287).
     root = Path.cwd()
     ensure_addons_path(root)
-    return run_compose_result("up", "-d", cwd=root)
+    return run_compose_result("up", "-d", cwd=root, timeout=None)
 
 
 @router.post("/down")

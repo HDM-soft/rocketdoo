@@ -628,3 +628,73 @@ def test_the_local_override_routes_both_ports():
 
     assert routers == {"demo": "demo-svc", "demo-lp": "demo-lp-svc"}
     assert services == {"demo-svc", "demo-lp-svc"}
+
+
+class TestDockerProbesAreBounded:
+    @pytest.mark.parametrize(
+        ("probe", "verb"),
+        [
+            (core_traefik.network_exists, "inspect"),
+            (core_traefik.traefik_running, "ps"),
+            (core_traefik._create_network, "create"),
+        ],
+    )
+    def test_a_hung_daemon_reads_as_false(self, monkeypatch, probe, verb):
+        seen = {}
+
+        def fake_run(cmd, **kwargs):
+            seen.update(kwargs)
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        assert probe() is False
+        assert seen["timeout"] == 15
+
+
+class TestComposeUpHasNoTimeout:
+    def _recorder(self, monkeypatch):
+        seen = []
+
+        def fake_run_compose(*args, **kwargs):
+            seen.append((args, kwargs))
+            return 0
+
+        monkeypatch.setattr(core_traefik, "run_compose", fake_run_compose)
+        monkeypatch.setattr(core_traefik, "network_exists", lambda: True)
+        return seen
+
+    def test_enable_runs_both_ups_without_a_timeout(self, monkeypatch, traefik_project):
+        seen = self._recorder(monkeypatch)
+
+        core_traefik.enable(traefik_project, mode="local", domain="demo.local")
+
+        assert len(seen) == 2
+        assert all(args == ("up", "-d") and "timeout" in kw and kw["timeout"] is None for args, kw in seen)
+
+    def test_disable_runs_up_without_a_timeout(self, monkeypatch, traefik_project):
+        seen = self._recorder(monkeypatch)
+        (traefik_project / "docker-compose.override.yml").write_text("services: {}\n")
+
+        assert core_traefik.disable(traefik_project) is True
+
+        assert len(seen) == 1
+        assert "timeout" in seen[0][1] and seen[0][1]["timeout"] is None
+
+
+class TestNetworkCreationIsReported:
+    def test_a_failed_creation_is_not_reported_as_created(self, monkeypatch, traefik_project):
+        monkeypatch.setattr(core_traefik, "run_compose", lambda *a, **k: 0)
+        monkeypatch.setattr(core_traefik, "network_exists", lambda: False)
+        monkeypatch.setattr(core_traefik, "_create_network", lambda: False)
+        messages = []
+
+        report = core_traefik.enable(
+            traefik_project,
+            mode="local",
+            domain="demo.local",
+            on_progress=lambda message, level: messages.append((message, level)),
+        )
+
+        assert report["network_created"] is False
+        assert ('Could not create network "traefik-public"', "warn") in messages

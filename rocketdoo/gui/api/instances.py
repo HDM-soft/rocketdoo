@@ -261,6 +261,9 @@ def deploy_instance(body: DeployRequest):
         env_cfg = manager.get_env(body.env)
         if not env_cfg:
             return {**result, "error": f"Environment '{body.env}' is not configured in instance.yaml."}
+        error = _password_error(body.env, env_cfg.get("vps") or {})
+        if error:
+            return {**result, "error": error}
         if env_cfg.get("type", "docker") == "docker":
             from rocketdoo.core.instance.deployer_docker import DockerInstanceDeployer
 
