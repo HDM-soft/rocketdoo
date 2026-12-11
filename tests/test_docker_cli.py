@@ -191,6 +191,35 @@ class TestBuild:
         ]
 
 
+class TestNoTimeout:
+    """A CLI command must never be cut by the default cap of `run_compose`."""
+
+    @pytest.mark.parametrize(
+        ("command", "args"),
+        [
+            (docker_cli.up, []),
+            (docker_cli.restart, []),
+            (docker_cli.down, []),
+            (docker_cli.status, []),
+            (docker_cli.stop, []),
+            (docker_cli.pause, []),
+            (docker_cli.build, ["--rebuild"]),
+        ],
+    )
+    def test_compose_runs_without_a_timeout(self, monkeypatch, project_dir, command, args):
+        seen = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append(kwargs)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        monkeypatch.setattr(docker_cli, "ensure_docker_installed", lambda: None)
+        monkeypatch.setattr(docker_cli.subprocess, "run", fake_run)
+        assert CliRunner().invoke(command, args).exit_code == 0
+        assert seen
+        assert all("timeout" in kwargs and kwargs["timeout"] is None for kwargs in seen)
+
+
 class TestStdioInheritance:
     """CA10: `up` without `-d` and `logs -f` must keep inheriting stdio.
 

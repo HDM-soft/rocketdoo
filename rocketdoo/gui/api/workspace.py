@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 from fastapi import APIRouter
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from rocketdoo.core.compose import compose_ps, is_running
 
@@ -94,7 +94,7 @@ def mkdir_project(body: MkdirRequest):
 
 class DiscoverRequest(BaseModel):
     base_dir: str = ""
-    max_depth: int = 3
+    max_depth: int = Field(3, ge=0, le=6)
 
 
 @router.post("/discover")

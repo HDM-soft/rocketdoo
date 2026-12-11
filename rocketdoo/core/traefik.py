@@ -20,6 +20,7 @@ NETWORK = "traefik-public"
 OVERRIDE_FILE = "docker-compose.override.yml"
 CONFIG_FILE = ".rkd/traefik.yaml"
 _DEFAULT_TRAEFIK_DIR = "./traefik"
+_DOCKER_TIMEOUT = 15
 
 
 class TraefikError(ServiceError):
@@ -75,13 +76,21 @@ def save_config(project_root: Path | str, config: dict) -> None:
         yaml.dump(config, f, default_flow_style=False, sort_keys=False, allow_unicode=True)
 
 
+def _docker(argv: list[str], **kwargs) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(argv, capture_output=True, timeout=_DOCKER_TIMEOUT, **kwargs)
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def network_exists() -> bool:
-    r = subprocess.run(["docker", "network", "inspect", NETWORK], capture_output=True)
-    return r.returncode == 0
+    r = _docker(["docker", "network", "inspect", NETWORK])
+    return r is not None and r.returncode == 0
 
 
-def _create_network() -> None:
-    subprocess.run(["docker", "network", "create", NETWORK], capture_output=True)
+def _create_network() -> bool:
+    r = _docker(["docker", "network", "create", NETWORK])
+    return r is not None and r.returncode == 0
 
 
 def override_exists(project_root: Path | str | None = None) -> bool:
@@ -90,8 +99,8 @@ def override_exists(project_root: Path | str | None = None) -> bool:
 
 
 def traefik_running() -> bool:
-    r = subprocess.run(["docker", "ps", "-q", "--filter", "name=traefik"], capture_output=True, text=True)
-    return bool(r.stdout.strip())
+    r = _docker(["docker", "ps", "-q", "--filter", "name=traefik"], text=True)
+    return r is not None and bool(r.stdout.strip())
 
 
 # ─── content generators ───────────────────────────────────────────────────────
@@ -332,9 +341,11 @@ def enable(
     network_created = False
     if not network_exists():
         report(f'Creating docker network "{NETWORK}"...', "info")
-        _create_network()
-        network_created = True
-        report(f'Network "{NETWORK}" created', "ok")
+        network_created = _create_network()
+        if network_created:
+            report(f'Network "{NETWORK}" created', "ok")
+        else:
+            report(f'Could not create network "{NETWORK}"', "warn")
     else:
         report(f'Network "{NETWORK}" already exists', "info")
 
@@ -356,14 +367,14 @@ def enable(
     report(f"Config saved to {CONFIG_FILE}", "ok")
 
     report("Starting Traefik...", "info")
-    traefik_started = run_compose("up", "-d", cwd=traefik_path) == 0
+    traefik_started = run_compose("up", "-d", cwd=traefik_path, timeout=None) == 0
     report(
         "Traefik started" if traefik_started else "Could not start Traefik (is Docker running?)",
         "ok" if traefik_started else "warn",
     )
 
     report("Restarting Odoo with Traefik integration...", "info")
-    project_restarted = run_compose("up", "-d", cwd=root) == 0
+    project_restarted = run_compose("up", "-d", cwd=root, timeout=None) == 0
     report(
         "Project restarted" if project_restarted else "Could not restart the project (is Docker running?)",
         "ok" if project_restarted else "warn",
@@ -400,7 +411,7 @@ def disable(project_root: Path | str, *, on_progress: ProgressCallback | None = 
     override.unlink()
     report(f"Removed {OVERRIDE_FILE}", "ok")
 
-    restarted = run_compose("up", "-d", cwd=root) == 0
+    restarted = run_compose("up", "-d", cwd=root, timeout=None) == 0
     report(
         "Project restarted" if restarted else "Could not restart the project (is Docker running?)",
         "ok" if restarted else "warn",

@@ -83,7 +83,7 @@ def mailpit_double(monkeypatch):
 
     calls = []
 
-    def fake_run_compose(*args, cwd=None):
+    def fake_run_compose(*args, cwd=None, **kwargs):
         calls.append(("run_compose", args))
         return 0
 

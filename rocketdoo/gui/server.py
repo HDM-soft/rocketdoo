@@ -1,11 +1,13 @@
 import asyncio
+import hashlib
+import mimetypes
 import secrets
+from email.utils import formatdate
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, QueryParams
 from starlette.routing import get_route_path
@@ -16,6 +18,7 @@ from rocketdoo.gui.api.instances import build_import_command
 STATIC_DIR = Path(__file__).parent / "static"
 
 DEFAULT_PORT = 8070
+_SPA_HEADERS = {"Cache-Control": "no-cache"}
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 
 
@@ -149,6 +152,23 @@ def local_origins(host: str = "127.0.0.1", port: int = DEFAULT_PORT) -> list[str
         # otherwise the page the user actually opens cannot call its own API.
         origins.append(f"http://{host}:{port}")
     return origins
+
+
+def _load_asset(path: Path) -> tuple[bytes, dict[str, str], str]:
+    content = path.read_bytes()
+    headers = {
+        "ETag": f'"{hashlib.sha256(content).hexdigest()}"',
+        "Last-Modified": formatdate(path.stat().st_mtime, usegmt=True),
+    }
+    return content, headers, mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+
+
+def _asset_response(request: Request, asset: tuple[bytes, dict[str, str], str], extra: dict[str, str] | None = None):
+    content, headers, media_type = asset
+    headers = {**headers, **(extra or {})}
+    if request.headers.get("if-none-match") == headers["ETag"]:
+        return Response(status_code=304, headers=headers)
+    return Response(content, media_type=media_type, headers=headers)
 
 
 def create_app(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str | None = None) -> FastAPI:
@@ -315,33 +335,39 @@ def create_app(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str | N
             except Exception:
                 pass
 
-    # Mounted before the catch-all below, which answers index.html for every
-    # path it sees: without this route an asset request would come back as
-    # HTML with a text/html content type, and the browser would refuse it.
-    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    # Read once and answered from memory: StaticFiles and FileResponse go
+    # through anyio's threadpool, whose limiter the /api handlers share, so
+    # with every slot busy the page itself stopped loading (#327).
+    assets = {path.name: _load_asset(path) for path in STATIC_DIR.iterdir() if path.is_file()}
 
-    # The SPA is one file with a fixed name, so without this the browser keeps
-    # serving its stored copy across upgrades — a user on a new version saw the
-    # previous interface until a forced refresh. "no-cache" does not disable
-    # caching, it requires revalidation: with the etag already sent, an
-    # unchanged file still answers 304.
-    _SPA_HEADERS = {"Cache-Control": "no-cache"}
+    # The SPA is one file with a fixed name, so without "no-cache" the browser
+    # keeps serving its stored copy across upgrades. It does not disable
+    # caching, it requires revalidation: an unchanged file still answers 304.
+    def _spa(request: Request):
+        index = assets.get("index.html")
+        if index is None:
+            return JSONResponse({"error": "GUI not found"}, status_code=404)
+        return _asset_response(request, index, _SPA_HEADERS)
 
-    @app.get("/", response_class=FileResponse)
-    async def root():
-        return FileResponse(STATIC_DIR / "index.html", headers=_SPA_HEADERS)
+    @app.get("/")
+    async def root(request: Request):
+        return _spa(request)
 
     @app.get("/health")
     async def health():
         return {"status": "ok", "version": __version__}
 
-    @app.get("/{path:path}", response_class=FileResponse)
-    async def spa_fallback(path: str):
+    @app.get("/static/{name:path}")
+    async def static_asset(request: Request, name: str):
+        asset = assets.get(name)
+        if asset is None:
+            return JSONResponse({"error": "Not found"}, status_code=404)
+        return _asset_response(request, asset)
+
+    @app.get("/{path:path}")
+    async def spa_fallback(request: Request, path: str):
         if path.startswith(("api/", "ws/")):
             return JSONResponse({"error": "Not found"}, status_code=404)
-        index = STATIC_DIR / "index.html"
-        if index.exists():
-            return FileResponse(index, headers=_SPA_HEADERS)
-        return JSONResponse({"error": "GUI not found"}, status_code=404)
+        return _spa(request)
 
     return app

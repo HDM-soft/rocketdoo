@@ -149,3 +149,46 @@ class TestTheDatabaseIsResolvedFromProjectRoot:
         mailpit.disable(target)
 
         assert self._container_in(seen[0]) == "db-target"
+
+
+class TestComposeTimeouts:
+    def _recorder(self, monkeypatch, restart_rc=0):
+        import rocketdoo.core.mailpit as mailpit
+
+        _patch_externals(monkeypatch)
+        calls = []
+
+        def fake_run_compose(*args, **kwargs):
+            calls.append((args, kwargs))
+            return restart_rc if args[0] == "restart" else 0
+
+        monkeypatch.setattr(mailpit, "run_compose", fake_run_compose)
+        monkeypatch.setattr(mailpit, "container_running", lambda *a, **k: True)
+        return calls
+
+    def test_up_has_no_timeout_and_the_rest_keep_the_default(self, tmp_path, monkeypatch):
+        calls = self._recorder(monkeypatch)
+        project = _scaffolded_project(tmp_path)
+
+        enable(project)
+        disable(project)
+
+        for args, kwargs in calls:
+            if args[0] == "up":
+                assert "timeout" in kwargs and kwargs["timeout"] is None
+            else:
+                assert args[0] in ("restart", "stop", "rm")
+                assert "timeout" not in kwargs
+
+    def test_a_timed_out_restart_is_not_reported_as_restarted(self, tmp_path, monkeypatch):
+        self._recorder(monkeypatch, restart_rc=124)
+        project = _scaffolded_project(tmp_path)
+
+        assert enable(project)["restarted"] is False
+        assert disable(project)["restarted"] is False
+
+    def test_a_successful_restart_is_reported(self, tmp_path, monkeypatch):
+        self._recorder(monkeypatch)
+        project = _scaffolded_project(tmp_path)
+
+        assert enable(project)["restarted"] is True
