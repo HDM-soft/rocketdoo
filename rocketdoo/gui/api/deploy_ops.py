@@ -229,7 +229,7 @@ def deploy_run(body: DeployRunRequest):
 
         # to_dict(), not the names: prepare_modules() takes dicts and reads the
         # path out of each one.
-        deployer = VPSDeployer(body.target, target_config, project_path)
+        deployer = VPSDeployer(body.target, target_config, project_path, deploy_config=config)
         result = deployer.execute([m.to_dict() for m in selected])
         ok = bool(getattr(result, "success", False))
         message = getattr(result, "message", "")

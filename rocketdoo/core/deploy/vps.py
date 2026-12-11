@@ -3,11 +3,14 @@ RocketDoo Deploy - VPS Deployer
 Deploys Odoo modules to VPS servers (Docker or Native)
 """
 
+import shlex
+import shutil
 import stat
 import subprocess
+from datetime import datetime, timezone
 from getpass import getpass
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from rich.console import Console
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
@@ -29,7 +32,7 @@ class VPSDeployer(BaseDeployer):
     Supports both SSH key and password authentication
     """
 
-    def __init__(self, target_name: str, config: Dict, project_path: Path):
+    def __init__(self, target_name: str, config: Dict, project_path: Path, deploy_config: Optional[Dict] = None):
         """
         Initialize VPS deployer
 
@@ -37,8 +40,9 @@ class VPSDeployer(BaseDeployer):
             target_name: Name of the target
             config: VPS configuration from deploy.yaml
             project_path: Root path of the project
+            deploy_config: Whole deploy.yaml, used for sections the target does not declare
         """
-        super().__init__(target_name, config, project_path)
+        super().__init__(target_name, config, project_path, deploy_config)
 
         # Extract connection config
         self.connection = config.get("connection", {})
@@ -86,8 +90,11 @@ class VPSDeployer(BaseDeployer):
         # Post-deploy config
         self.post_deploy_config = config.get("post_deploy", {})
 
+        self._backup_dir: Optional[str] = None
+        self._backup_modules: List[str] = []
+
         # Module packager
-        exclude_patterns = config.get("modules", {}).get("exclude_patterns", [])
+        exclude_patterns = self._section("modules").get("exclude_patterns", [])
         self.packager = ModulePackager(project_path, exclude_patterns)
 
         # Ask for password interactively if required and not set
@@ -99,7 +106,7 @@ class VPSDeployer(BaseDeployer):
                 raise ValueError("Password authentication selected but no password provided")
 
             # Persist password locally (secure storage)
-            secrets_dir = Path(".rkd/secrets")
+            secrets_dir = self.project_path / ".rkd" / "secrets"
             secrets_dir.mkdir(parents=True, exist_ok=True)
 
             secret_file = secrets_dir / f"vps_{self.target_name}.env"
@@ -144,6 +151,19 @@ class VPSDeployer(BaseDeployer):
                 errors.append("Password authentication selected but 'password' not configured or environment variable not set")
             elif not check_sshpass():
                 errors.append("Password authentication requires 'sshpass'. Install it with: sudo apt install sshpass")
+
+        target = self._target_path()
+        if target and not target.startswith("/"):
+            errors.append(f"Addons path must be absolute, got '{target}'")
+
+        if self._section("backup").get("enabled", True):
+            root = self._section("backup").get("path") or ""
+            if root.startswith("~"):
+                errors.append(f"'backup.path' must not start with '~', got '{root}'")
+            try:
+                self._backup_settings()
+            except ValueError as e:
+                errors.append(str(e))
 
         # Validate type-specific config
         if self.deployment_type == "docker":
@@ -256,11 +276,7 @@ class VPSDeployer(BaseDeployer):
             self.log(f"Preparing {len(modules)} modules...", "info")
             temp_dir = self.packager.prepare_modules(modules)
 
-            # Determine target path on remote server
-            if self.deployment_type == "docker":
-                target_path = self.addons_mount
-            else:
-                target_path = self.remote_addons_path
+            target_path = self._target_path()
 
             # Transfer modules
             self.log(f"Transferring modules to {self.host}:{target_path}...", "info")
@@ -291,8 +307,6 @@ class VPSDeployer(BaseDeployer):
                     progress.update(task, advance=1)
 
             # Clean up temp directory
-            import shutil
-
             shutil.rmtree(temp_dir)
 
             self.log("✓ All modules transferred successfully", "success")
@@ -304,6 +318,114 @@ class VPSDeployer(BaseDeployer):
         except Exception as e:
             self.log(f"Deployment failed: {e}", "error")
             return DeploymentResult(success=False, message=f"Deployment error: {e}")
+
+    def _target_path(self) -> str:
+        """Remote directory where the modules live"""
+        return self.addons_mount if self.deployment_type == "docker" else self.remote_addons_path
+
+    def _restart_odoo(self) -> Optional[DeploymentResult]:
+        """Restart Odoo; returns the failure result, or None when it worked"""
+        if self.deployment_type == "docker":
+            result = self._run_ssh_command(f"cd {self.compose_path} && docker-compose restart {self.container_name}")
+            if result.returncode != 0:
+                self.log(f"Failed to restart container: {result.stderr}", "error")
+                return DeploymentResult(success=False, message="Failed to restart Docker container")
+        else:
+            result = self._run_ssh_command(f"systemctl restart {self.service_name}", use_sudo=True)
+            if result.returncode != 0:
+                self.log(f"Failed to restart service: {result.stderr}", "error")
+                return DeploymentResult(success=False, message="Failed to restart Odoo service")
+        return None
+
+    @staticmethod
+    def _shell_path(path: str) -> str:
+        """Quote a remote path; a relative one is anchored at the SSH user's home"""
+        if path.startswith("/"):
+            return shlex.quote(path)
+        return f'"$HOME"/{shlex.quote(path)}'
+
+    def _backup_settings(self) -> tuple[str, int]:
+        """Backup root and keep_last; raises ValueError when keep_last is unusable"""
+        backup = self._section("backup")
+        root = backup.get("path") or ".rkd/deploy_backups"
+        raw = backup.get("keep_last")
+        keep_last = 3 if raw is None else raw
+        if isinstance(keep_last, bool) or not isinstance(keep_last, int):
+            raise ValueError(f"backup.keep_last must be an integer, got {raw!r}")
+        return root, max(keep_last, 1)
+
+    def _backup_key(self) -> str:
+        return self._target_path().strip("/").replace("/", "_") or "root"
+
+    def _backup_script(self, backup_root: str, stamp: str, modules: List[str], keep_last: int) -> str:
+        """Shell script that copies the existing modules aside and prunes older backups"""
+        names = " ".join(shlex.quote(m) for m in modules)
+        return "\n".join(
+            [
+                "set -e",
+                f"T={shlex.quote(self._target_path())}",
+                f"R={self._shell_path(backup_root)}/{shlex.quote(self._backup_key())}",
+                f'B="$R"/{shlex.quote(stamp)}',
+                'mkdir -p "$R"',
+                'mkdir "$B"',
+                f"for m in {names}; do",
+                '  if [ -d "$T/$m" ]; then cp -a "$T/$m" "$B/$m"; fi',
+                "done",
+                f'ls -1 "$R" | grep -vxF {shlex.quote(stamp)} | sort -r | tail -n +{keep_last} '
+                '| while IFS= read -r d; do rm -rf "$R/$d"; done',
+            ]
+        )
+
+    def _restore_script(self, backup_dir: str, modules: List[str]) -> str:
+        """Shell script that puts the backed up modules back and removes the new ones"""
+        names = " ".join(shlex.quote(m) for m in modules)
+        return "\n".join(
+            [
+                "set -e",
+                f"T={shlex.quote(self._target_path())}",
+                f"B={self._shell_path(backup_dir)}",
+                '[ -d "$B" ] || { echo "backup missing: $B" >&2; exit 1; }',
+                f"for m in {names}; do",
+                '  rm -rf "$T/$m"',
+                '  if [ -d "$B/$m" ]; then cp -a "$B/$m" "$T/$m"; fi',
+                "done",
+            ]
+        )
+
+    @staticmethod
+    def _sh(script: str) -> str:
+        return f"sh -c {shlex.quote(script)}"
+
+    def create_backup(self, modules: List[Dict]) -> bool:
+        """
+        Copy the modules that already exist on the server to a backup directory
+
+        Returns:
+            True if the backup was taken
+        """
+        try:
+            root, keep_last = self._backup_settings()
+        except ValueError as e:
+            self.log(f"Error creating remote backup: {e}", "error")
+            return False
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+        names = [m["name"] for m in modules]
+        script = self._backup_script(root, stamp, names, keep_last)
+
+        try:
+            result = self._run_ssh_command(self._sh(script))
+        except Exception as e:
+            self.log(f"Error creating remote backup: {e}", "error")
+            return False
+
+        if result.returncode != 0:
+            self.log(f"Error creating remote backup: {result.stderr}", "error")
+            return False
+
+        self._backup_dir = f"{root.rstrip('/')}/{self._backup_key()}/{stamp}"
+        self._backup_modules = names
+        self.log(f"Remote backup at {self._backup_dir}", "success")
+        return True
 
     def post_deploy_actions(self) -> DeploymentResult:
         """
@@ -322,20 +444,9 @@ class VPSDeployer(BaseDeployer):
             if self.post_deploy_config.get("restart_service", False):
                 self.log("Restarting Odoo service...", "info")
 
-                if self.deployment_type == "docker":
-                    # Restart Docker container
-                    result = self._run_ssh_command(f"cd {self.compose_path} && docker-compose restart {self.container_name}")
-
-                    if result.returncode != 0:
-                        self.log(f"Failed to restart container: {result.stderr}", "error")
-                        return DeploymentResult(success=False, message="Failed to restart Docker container")
-                else:
-                    # Restart systemd service with sudo (handles password if needed)
-                    result = self._run_ssh_command(f"systemctl restart {self.service_name}", use_sudo=True)
-
-                    if result.returncode != 0:
-                        self.log(f"Failed to restart service: {result.stderr}", "error")
-                        return DeploymentResult(success=False, message="Failed to restart Odoo service")
+                restart_failure = self._restart_odoo()
+                if restart_failure is not None:
+                    return restart_failure
 
                 self.log("✓ Service restarted", "success")
 
@@ -532,57 +643,30 @@ class VPSDeployer(BaseDeployer):
 
     def rollback(self) -> DeploymentResult:
         """
-        Rollback deployment by restoring from backup
+        Roll the modules back to the remote backup taken before the deploy
 
         Returns:
             DeploymentResult
         """
+        if self._backup_dir is None:
+            self.log("No remote backup was taken: nothing was reverted on the server", "warning")
+            return DeploymentResult(success=False, message="No remote backup to restore")
+
         try:
             self.log("Initiating rollback...", "warning")
+            result = self._run_ssh_command(self._sh(self._restore_script(self._backup_dir, self._backup_modules)))
+            if result.returncode != 0:
+                self.log(f"Rollback failed: {result.stderr}", "error")
+                return DeploymentResult(success=False, message="Rollback failed")
 
-            # Find latest backup
-            backup_config = self.config.get("backup", {})
-            backup_path = self.project_path / backup_config.get("path", ".rkd/deploy_backups")
+            if self.post_deploy_config.get("restart_service", False):
+                restart_failure = self._restart_odoo()
+                if restart_failure is not None:
+                    return restart_failure
 
-            if not backup_path.exists():
-                return DeploymentResult(success=False, message="No backups found for rollback")
-
-            # Get latest backup for this target
-            backups = sorted(
-                [d for d in backup_path.iterdir() if d.is_dir() and d.name.startswith(self.target_name)],
-                key=lambda x: x.stat().st_mtime,
-                reverse=True,
-            )
-
-            if not backups:
-                return DeploymentResult(success=False, message="No backups found for this target")
-
-            latest_backup = backups[0]
-            self.log(f"Restoring from backup: {latest_backup.name}", "info")
-
-            # Upload backup to server
-            if self.deployment_type == "docker":
-                target_path = self.addons_mount
-            else:
-                target_path = self.remote_addons_path
-
-            # Upload each module from backup
-            for module_dir in latest_backup.iterdir():
-                if module_dir.is_dir():
-                    success = self._upload_directory(module_dir, f"{target_path}/{module_dir.name}")
-                    if not success:
-                        self.log(f"Failed to restore module: {module_dir.name}", "error")
-
-            # Restart service
-            if self.deployment_type == "docker":
-                self._run_ssh_command(f"cd {self.compose_path} && docker-compose restart {self.container_name}")
-
-            else:
-                self._run_ssh_command(f"systemctl restart {self.service_name}", use_sudo=True)
-
-            self.log("✓ Rollback completed", "success")
-
-            return DeploymentResult(success=True, message="Rollback completed successfully")
+            message = f"Rollback completed: restored {len(self._backup_modules)} module(s) from {self._backup_dir}"
+            self.log(message, "success")
+            return DeploymentResult(success=True, message=message)
 
         except Exception as e:
             self.log(f"Rollback failed: {e}", "error")
