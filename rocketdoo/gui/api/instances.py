@@ -169,7 +169,12 @@ class InstanceInitRequest(BaseModel):
 def init_instances(body: InstanceInitRequest):
     """Save instance configuration (.rkd/instance.yaml) from GUI form data."""
     try:
-        from rocketdoo.core.instance.config_manager import InstanceConfigManager, merge_environments
+        from rocketdoo.core.instance.config_manager import (
+            REMOTE_PATH_HINT,
+            InstanceConfigManager,
+            invalid_remote_path,
+            merge_environments,
+        )
         from rocketdoo.core.instance.secrets_store import random_password
         from rocketdoo.core.project_info import project_exists
 
@@ -201,6 +206,9 @@ def init_instances(body: InstanceInitRequest):
             raw[env] = values
 
         config = InstanceConfig.model_validate({"environments": raw})
+        bad = {name: env.remote_path for name, env in config.environments.items() if invalid_remote_path(env.remote_path)}
+        if bad:
+            return {"ok": False, "error": f"remote_path not usable: {bad}. {REMOTE_PATH_HINT}"}
         manager.save(merge_environments(existing, config.to_yaml_dict()["environments"]))
         return {
             "ok": True,
