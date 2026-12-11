@@ -482,7 +482,7 @@ class TestADeployThatIsBlocked:
         assert self._docker(tmp_path).deploy() is False
         sent = " ".join(" ".join(map(str, cmd)) + (kw.get("input") or "") for cmd, kw in traced)
         assert "rsync" not in sent and "docker compose build" not in sent
-        assert not (tmp_path / ".rkd").exists()
+        assert {p.name for p in (tmp_path / ".rkd").iterdir()} == {"history.jsonl"}
 
     def test_docker_stops_on_a_missing_local_enterprise_before_any_transfer(
         self, tmp_path, monkeypatch, traced, green_preflight

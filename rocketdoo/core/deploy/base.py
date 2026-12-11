@@ -4,12 +4,13 @@ Abstract base class for all deployers
 """
 
 from abc import ABC, abstractmethod
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from rich.console import Console
 
+from rocketdoo.core import history
 from rocketdoo.core.models import DeploymentResult
 
 console = Console()
@@ -42,6 +43,12 @@ class BaseDeployer(ABC):
         # Deployment logs
         self.logs = []
 
+        logging_section = self._section("logging")
+        self._log_file = history.log_path(self.project_path, logging_section)
+        self._log_threshold = history.LOG_LEVELS.get(str(logging_section.get("level", "info")).lower(), 20)
+        if logging_section.get("file") and self._log_file is None:
+            self.console.print("Deploy log disabled: logging.file must be inside the project", style="yellow")
+
     def _section(self, key: str) -> Dict:
         """Resolve a config section: the target wins over the top level of deploy.yaml"""
         source = self.config if key in self.config else self.deploy_config
@@ -56,6 +63,14 @@ class BaseDeployer(ABC):
         # Also print to console
         styles = {"info": "cyan", "success": "green", "warning": "yellow", "error": "red"}
         self.console.print(f"[{timestamp}] {message}", style=styles.get(level, "white"))
+
+        if self._log_file and history.LOG_LEVELS.get(level, 20) >= self._log_threshold:
+            iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            try:
+                history.append_line(self._log_file, f"{iso} {level.upper()} {self.target_name} {history.redact(message)}\n")
+            except OSError as exc:
+                self._log_file = None
+                self.console.print(f"Deploy log disabled: {exc}", style="yellow")
 
     @abstractmethod
     def validate_config(self) -> List[str]:
@@ -177,9 +192,7 @@ class BaseDeployer(ABC):
 
     def execute(self, modules: List[Dict]) -> DeploymentResult:
         """
-        Execute the complete deployment
-
-        This is the main method that orchestrates the entire process
+        Execute the complete deployment and record it in the deploy history
 
         Args:
             modules: List of modules to deploy
@@ -187,6 +200,25 @@ class BaseDeployer(ABC):
         Returns:
             DeploymentResult with final result
         """
+        entry = {
+            "kind": "modules",
+            "target": self.target_name,
+            "target_type": self.config.get("type", ""),
+            "host": (self.config.get("connection") or {}).get("host", ""),
+            "modules": [m["name"] for m in modules],
+        }
+        with history.recording(self.project_path, entry):
+            result = self._execute(modules)
+            if not result.success:
+                entry["outcome"] = "failed"
+            else:
+                entry["outcome"] = "partial" if "post_deploy" in result.details else "success"
+            entry["message"] = result.message
+            if "rollback" in result.details:
+                entry["rollback"] = dict(result.details["rollback"])
+            return result
+
+    def _execute(self, modules: List[Dict]) -> DeploymentResult:
         self.console.print(f"\n🚀 Starting deployment to: {self.target_name}", style="bold blue")
         self.console.print(f"📦 Modules to deploy: {len(modules)}\n")
 
@@ -242,9 +274,9 @@ class BaseDeployer(ABC):
             self.log("Post-deploy failed", "warning")
             # Don't rollback here, modules are already deployed
 
+        details = {"modules_deployed": len(modules), "logs": self.logs}
+        if not post_result.success:
+            details["post_deploy"] = {"success": False, "message": post_result.message}
+
         self.console.print("\n✅ Deployment completed successfully!", style="bold green")
-        return DeploymentResult(
-            success=True,
-            message=f"Deployment to {self.target_name} completed",
-            details={"modules_deployed": len(modules), "logs": self.logs},
-        )
+        return DeploymentResult(success=True, message=f"Deployment to {self.target_name} completed", details=details)

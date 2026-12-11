@@ -571,3 +571,137 @@ def test_env_files_never_reach_the_package(tmp_path, name, excluded):
     path.write_text("SECRET=1")
 
     assert packager.should_exclude(path) is excluded
+
+
+class _PostFails(_Deployer):
+    def post_deploy_actions(self):
+        return DeploymentResult(success=False, message="restart failed")
+
+
+class _Raises(_Deployer):
+    def pre_deploy_check(self):
+        raise RuntimeError("boom https://u:tok@host/x.git")
+
+
+class _Interrupted(_Deployer):
+    def deploy_modules(self, modules):
+        raise KeyboardInterrupt
+
+
+class _InvalidConfig(_Deployer):
+    def validate_config(self):
+        return ["bad"]
+
+
+def _history(root):
+    from rocketdoo.core import history
+
+    return history.read(root)
+
+
+class TestExecuteRecordsHistory:
+    MODULES = [{"name": "mod_a", "full_path": "/nonexistent"}]
+
+    def _run(self, deployer):
+        return deployer.execute(self.MODULES)
+
+    def test_success(self, tmp_path):
+        config = {"type": "vps", "connection": {"host": "h.example"}}
+        result = self._run(_Deployer("prod", config, tmp_path))
+        entry = _history(tmp_path)[0]
+        assert result.success and result.message == "Deployment to prod completed"
+        assert (entry["kind"], entry["target"], entry["outcome"]) == ("modules", "prod", "success")
+        assert (entry["target_type"], entry["host"], entry["modules"]) == ("vps", "h.example", ["mod_a"])
+
+    def test_one_line_per_run(self, tmp_path):
+        deployer = _Deployer("prod", {}, tmp_path)
+        self._run(deployer)
+        self._run(deployer)
+        assert len(_history(tmp_path)) == 2
+
+    def test_invalid_config(self, tmp_path):
+        result = self._run(_InvalidConfig("prod", {}, tmp_path))
+        assert result.message == "Invalid configuration"
+        assert _history(tmp_path)[0]["outcome"] == "failed"
+
+    def test_module_validation_failure(self, tmp_path):
+        result = self._run(_Deployer("prod", {}, tmp_path, deploy_config={"validations": {"check_manifest": True}}))
+        assert result.message == "Module validation failed"
+        assert _history(tmp_path)[0]["outcome"] == "failed"
+
+    def test_precheck_failure(self, tmp_path):
+        result = self._run(_Deployer("prod", {}, tmp_path, precheck=False))
+        assert result.message == "Pre-deploy check failed"
+        assert _history(tmp_path)[0]["outcome"] == "failed"
+
+    def test_deploy_failure_records_the_rollback(self, tmp_path):
+        result = self._run(_Deployer("prod", {}, tmp_path, deploy_ok=False))
+        entry = _history(tmp_path)[0]
+        assert result.message == "x; rollback: x"
+        assert entry["outcome"] == "failed"
+        assert entry["rollback"] == {"success": True, "message": "x"}
+
+    def test_failed_post_deploy_is_partial(self, tmp_path):
+        result = self._run(_PostFails("prod", {}, tmp_path))
+        assert result.success
+        assert result.details["post_deploy"] == {"success": False, "message": "restart failed"}
+        assert _history(tmp_path)[0]["outcome"] == "partial"
+
+    def test_exception_is_recorded_redacted_and_raised(self, tmp_path):
+        with pytest.raises(RuntimeError):
+            self._run(_Raises("prod", {}, tmp_path))
+        entry = _history(tmp_path)[0]
+        assert entry["outcome"] == "failed" and "tok" not in entry["message"]
+
+    def test_keyboard_interrupt_is_cancelled(self, tmp_path):
+        with pytest.raises(KeyboardInterrupt):
+            self._run(_Interrupted("prod", {}, tmp_path))
+        assert _history(tmp_path)[0]["outcome"] == "cancelled"
+
+    def test_unwritable_rkd_dir_does_not_change_the_result(self, tmp_path):
+        (tmp_path / ".rkd").write_text("file")
+        assert self._run(_Deployer("prod", {}, tmp_path)).success
+
+
+class TestDeployLog:
+    def _log(self, tmp_path, **section):
+        return _Deployer("prod", {}, tmp_path, deploy_config={"logging": section})
+
+    def test_no_logging_section_writes_nothing(self, tmp_path):
+        _Deployer("prod", {}, tmp_path).execute([])
+        assert not (tmp_path / ".rkd" / "deploy.log").exists()
+
+    def test_level_filters(self, tmp_path):
+        deployer = self._log(tmp_path, file=".rkd/deploy.log", level="WARNING")
+        deployer.log("quiet", "info")
+        deployer.log("loud", "warning")
+        deployer.log("bad", "error")
+        text = (tmp_path / ".rkd" / "deploy.log").read_text()
+        assert "quiet" not in text and "WARNING prod loud" in text and "ERROR prod bad" in text
+
+    def test_success_enters_at_info(self, tmp_path):
+        deployer = self._log(tmp_path, file=".rkd/deploy.log", level="INFO")
+        deployer.log("done", "success")
+        assert "SUCCESS prod done" in (tmp_path / ".rkd" / "deploy.log").read_text()
+
+    def test_path_outside_the_project_is_not_written(self, tmp_path):
+        project = tmp_path / "project"
+        project.mkdir()
+        deployer = self._log(project, file="../fuera.log")
+        deployer.log("x", "error")
+        assert not (tmp_path / "fuera.log").exists()
+
+    def test_secrets_never_reach_the_files(self, tmp_path):
+        deployer = self._log(tmp_path, file=".rkd/deploy.log")
+        deployer.log("clone https://u:tok@host/x.git password=hunter2", "error")
+        deployer.log("ok", "info")
+        with pytest.raises(RuntimeError):
+            _Raises("prod", {}, tmp_path).execute([])
+        for name in ("deploy.log", "history.jsonl"):
+            text = (tmp_path / ".rkd" / name).read_text()
+            assert "tok@" not in text and "hunter2" not in text
+
+    def test_unwritable_log_does_not_change_the_result(self, tmp_path):
+        (tmp_path / ".rkd").write_text("file")
+        deployer = self._log(tmp_path, file=".rkd/deploy.log")
+        assert deployer.execute([]).success
