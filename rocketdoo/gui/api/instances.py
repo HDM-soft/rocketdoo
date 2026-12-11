@@ -4,7 +4,7 @@ from pathlib import Path
 
 import yaml
 from fastapi import APIRouter
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from rocketdoo.core.instance.config_manager import InstanceConfigManager
 from rocketdoo.core.models import InstanceConfig
@@ -215,6 +215,102 @@ def init_instances(body: InstanceInitRequest):
             "environments": list(config.environments),
             "incomplete": {name: env.missing_fields() for name, env in config.environments.items() if not env.is_deployable},
         }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+class EnvPatch(BaseModel):
+    """The fields of EnvConfig, all optional: what is not sent is left as it is."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: str | None = None
+    host: str | None = None
+    port: int | None = None
+    user: str | None = None
+    auth_method: str | None = None
+    ssh_key: str | None = None
+    password_ref: str | None = None
+    odoo_version: str | None = None
+    odoo_tag: str | None = None
+    domain: str | None = None
+    email: str | None = None
+    db_user: str | None = None
+    db_name: str | None = None
+    db_version: str | None = None
+    admin_passwd: str | None = None
+    use_enterprise: bool | None = None
+    use_gitman: bool | None = None
+    gitman_config: str | None = None
+    pg_profile: str | None = None
+    proxy_mode: bool | None = None
+    remote_path: str | None = None
+    seed_database: str | None = None
+
+
+_PATCH_ALIASES = {"password_ref": "password", "email": "traefik_email"}
+_VPS_FIELDS = {"host", "port", "user", "auth_method", "ssh_key", "password"}
+# A field the model derives from another one, mapped to its source. db_name is
+# left out: equal to db_user it reads the same chosen or derived, and following
+# a new db_user would point Odoo at another database.
+_DERIVED = {"odoo_tag": "odoo_version", "remote_path": "type"}
+
+
+def _derived_value(env: str, values: dict, field: str):
+    """What the model fills `field` with when it is left empty."""
+    return InstanceConfig.model_validate({"environments": {env: {**values, field: ""}}}).to_yaml_dict()["environments"][env][
+        field
+    ]
+
+
+@router.patch("/{env}")
+def patch_instance(env: str, body: EnvPatch):
+    """Change the fields sent for one environment and leave every other one as it is (#310)."""
+    from rocketdoo.core.instance.config_manager import (
+        REMOTE_PATH_HINT,
+        invalid_identifiers,
+        invalid_remote_path,
+        merge_environments,
+    )
+    from rocketdoo.core.project_info import project_exists
+
+    try:
+        root = Path.cwd()
+        if not project_exists(root):
+            return {"ok": False, "error": f"No Rocketdoo project in {root}. Open a project first."}
+        changes = {_PATCH_ALIASES.get(k, k): v for k, v in body.model_dump(exclude_unset=True).items()}
+        if not changes:
+            return {"ok": False, "error": "Nothing to change."}
+        nulls = sorted(k for k, v in changes.items() if v is None)
+        if nulls:
+            return {"ok": False, "error": f"null is not a value for {nulls}: send a value or leave the field out."}
+        manager = InstanceConfigManager(root)
+        existing = manager.load() if manager.exists() else {}
+        if env not in existing.get("environments", {}):
+            return {"ok": False, "error": f"Environment '{env}' is not configured in instance.yaml."}
+
+        current = existing["environments"][env]
+        # A derived value that still follows its source follows it to the new one:
+        # changing odoo_version alone must not leave odoo_tag building the old image.
+        stale = [
+            field
+            for field, source in _DERIVED.items()
+            if source in changes and field not in changes and current[field] == _derived_value(env, current, field)
+        ]
+        for field in stale:
+            current[field] = ""
+        for key, value in changes.items():
+            (current["vps"] if key in _VPS_FIELDS else current)[key] = value
+
+        config = InstanceConfig.model_validate({"environments": {env: current}})
+        updated = config.environments[env]
+        bad_names = invalid_identifiers(updated.db_user, updated.db_name)
+        if bad_names:
+            return {"ok": False, "error": f"Not a valid PostgreSQL identifier: {bad_names}."}
+        if invalid_remote_path(updated.remote_path):
+            return {"ok": False, "error": f"remote_path not usable: {updated.remote_path!r}. {REMOTE_PATH_HINT}"}
+        manager.save(merge_environments(existing, config.to_yaml_dict()["environments"]))
+        return {"ok": True, "env": env, "changed": sorted({*changes, *stale}), "incomplete": updated.missing_fields()}
     except Exception as e:
         return {"ok": False, "error": str(e)}
 

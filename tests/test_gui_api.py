@@ -922,6 +922,155 @@ class TestInstancesRoundTrip:
         assert "vps.host" in body["incomplete"]["stage"]
 
 
+class TestInstancesPatch:
+    """PATCH changes the fields sent and nothing else (#310)."""
+
+    FULL = {
+        "type": "docker",
+        "host": "vps.example.com",
+        "port": 2222,
+        "user": "deploy",
+        "ssh_key": "~/.ssh/id_ed25519",
+        "odoo_version": "18.0",
+        "odoo_tag": "18.0-custom",
+        "domain": "stage.example.com",
+        "email": "ops@example.com",
+        "db_user": "odoo_custom",
+        "db_name": "client_db",
+        "db_version": "15",
+        "admin_passwd": "master-secret",
+        "use_enterprise": True,
+        "use_gitman": True,
+        "gitman_config": "repos.yaml",
+        "pg_profile": "medium",
+        "proxy_mode": True,
+        "remote_path": "/opt/client-stage",
+    }
+
+    @pytest.fixture(autouse=True)
+    def _configured(self, client, project_dir):
+        (project_dir / "Dockerfile").write_text("FROM odoo:18.0\n")
+        (project_dir / "docker-compose.yaml").write_text("services: {}\n")
+        body = {"environments": {"stage": self.FULL, "prod": {**self.FULL, "domain": "prod.example.com"}}}
+        assert client.post("/api/instances/init", json=body).json()["ok"] is True
+        path = project_dir / ".rkd" / "instance.yaml"
+        data = yaml.safe_load(path.read_text())
+        data["environments"]["stage"]["resources"]["workers"] = 3
+        path.write_text(yaml.safe_dump(data))
+        self.path = path
+
+    def _saved(self):
+        return yaml.safe_load(self.path.read_text())["environments"]
+
+    def test_changes_only_what_is_sent(self, client):
+        before = self._saved()
+
+        body = client.patch("/api/instances/stage", json={"domain": "new.example.com"}).json()
+
+        assert body["ok"] is True
+        assert body["changed"] == ["domain"]
+        after = self._saved()
+        assert after["stage"]["domain"] == "new.example.com"
+        after["stage"]["domain"] = before["stage"]["domain"]
+        assert after == before
+
+    def test_a_connection_field_lands_inside_vps(self, client):
+        client.patch("/api/instances/stage", json={"host": "other.example.com", "port": 22})
+
+        vps = self._saved()["stage"]["vps"]
+        assert (vps["host"], vps["port"], vps["user"]) == ("other.example.com", 22, "deploy")
+
+    def test_the_form_names_are_translated(self, client):
+        client.patch("/api/instances/stage", json={"email": "new@example.com"})
+
+        assert self._saved()["stage"]["traefik_email"] == "new@example.com"
+
+    def test_switching_to_password_auth(self, client):
+        body = client.patch(
+            "/api/instances/stage",
+            json={"auth_method": "password", "ssh_key": "", "password_ref": "${INSTANCE_STAGE_PASSWORD}"},
+        ).json()
+
+        assert body["ok"] is True
+        vps = self._saved()["stage"]["vps"]
+        assert (vps["auth_method"], vps["ssh_key"], vps["password"]) == ("password", "", "${INSTANCE_STAGE_PASSWORD}")
+
+    def test_the_response_carries_no_values(self, client):
+        body = client.patch("/api/instances/stage", json={"admin_passwd": "new-master"}).json()
+
+        assert body["ok"] is True
+        assert "new-master" not in str(body)
+        assert self._saved()["stage"]["admin_passwd"] == "new-master"
+
+    @pytest.mark.parametrize(
+        ("env", "payload", "error"),
+        [
+            ("qa", {"domain": "x.example.com"}, "not configured"),
+            ("stage", {}, "Nothing to change"),
+            ("stage", {"remote_path": "/opt/a b"}, "remote_path"),
+            ("stage", {"pg_profile": "huge"}, "pg_profile"),
+            ("stage", {"password_ref": "secret"}, "ssh_key"),
+            ("stage", {"domain": None}, "null is not a value"),
+            ("stage", {"db_user": "bad name;x"}, "PostgreSQL identifier"),
+        ],
+    )
+    def test_a_rejected_patch_writes_nothing(self, client, env, payload, error):
+        before = self.path.read_text()
+
+        body = client.patch(f"/api/instances/{env}", json=payload).json()
+
+        assert body["ok"] is False
+        assert error in body["error"]
+        assert self.path.read_text() == before
+
+    def test_an_unknown_field_is_refused(self, client):
+        before = self.path.read_text()
+
+        response = client.patch("/api/instances/stage", json={"domian": "x.example.com"})
+
+        assert response.status_code == 422
+        assert self.path.read_text() == before
+
+    def test_explicit_derived_values_are_kept(self, client):
+        client.patch("/api/instances/stage", json={"odoo_version": "19.0", "db_user": "odoo_new", "type": "native"})
+
+        stage = self._saved()["stage"]
+        assert (stage["odoo_tag"], stage["db_name"], stage["remote_path"]) == (
+            "18.0-custom",
+            "client_db",
+            "/opt/client-stage",
+        )
+
+    def test_derived_values_follow_their_source(self, client):
+        assert client.post("/api/instances/init", json={"environments": {"qa": {"host": "h"}}}).json()["ok"] is True
+
+        body = client.patch("/api/instances/qa", json={"odoo_version": "19.0", "db_user": "odoo_new", "type": "native"})
+
+        qa = self._saved()["qa"]
+        assert (qa["odoo_tag"], qa["remote_path"]) == ("19.0", "/opt/odoo/extra-addons")
+        assert {"odoo_tag", "remote_path"} <= set(body.json()["changed"])
+
+    def test_the_database_name_does_not_follow_the_role(self, client):
+        """db_name names the data: a new role must not point Odoo at another database."""
+        assert client.post("/api/instances/init", json={"environments": {"qa": {"host": "h"}}}).json()["ok"] is True
+
+        client.patch("/api/instances/qa", json={"db_user": "odoo_new"})
+
+        qa = self._saved()["qa"]
+        assert (qa["db_user"], qa["db_name"]) == ("odoo_new", "odoo_qa")
+
+    def test_refuses_outside_a_project(self, client, project_dir):
+        (project_dir / "Dockerfile").unlink()
+        (project_dir / "docker-compose.yaml").unlink()
+        before = self.path.read_text()
+
+        body = client.patch("/api/instances/stage", json={"domain": "x.example.com"}).json()
+
+        assert body["ok"] is False
+        assert "No Rocketdoo project" in body["error"]
+        assert self.path.read_text() == before
+
+
 class TestCORSPolicy:
     """The GUI API must only be callable from the page it serves.
 
