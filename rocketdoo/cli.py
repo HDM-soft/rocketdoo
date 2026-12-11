@@ -474,7 +474,10 @@ def info():
     missing = missing_entries(Path.cwd())
     if missing:
         warn = Text()
-        warn.append("⚠️  These files hold credentials and are not ignored by git:\n\n", style="bold yellow")
+        warn.append(
+            "⚠️  Your .gitignore does not contain these rules verbatim (files that hold credentials):\n\n",
+            style="bold yellow",
+        )
         for pattern, why in missing:
             warn.append(f"   {pattern}", style="bold")
             warn.append(f" — {why}\n", style="dim")
@@ -485,7 +488,7 @@ def info():
         console.print(
             Panel(
                 warn,
-                title="[bold yellow]Secrets at risk[/bold yellow]",
+                title="[bold yellow]Secret rules missing[/bold yellow]",
                 border_style="yellow",
                 box=box.ROUNDED,
                 padding=(1, 1),

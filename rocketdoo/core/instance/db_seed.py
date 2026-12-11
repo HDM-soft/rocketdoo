@@ -282,7 +282,7 @@ def docker_state_script(compose_dir: str, *, db_name: str, db_user: str, ready_r
     """
     wait = (
         f"for _ in $(seq 1 {ready_retries}); do "
-        f"if docker compose exec -T db pg_isready -U {shlex.quote(db_user)} -q; then break; fi; sleep 2; done"
+        f"if docker compose exec -T db pg_isready -h 127.0.0.1 -U {shlex.quote(db_user)} -q; then break; fi; sleep 2; done"
     )
     return _state_script(
         prefix="docker compose exec -T db",

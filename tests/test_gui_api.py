@@ -293,6 +293,20 @@ class TestDockerUpEndpoint:
         assert f"{CONTAINER_ADDONS_ROOT}/oca" in conf_seen_by_docker["addons_path"]
 
 
+class TestDockerUpHasNoTimeout:
+    def test_up_is_not_capped(self, client, project_dir, monkeypatch):
+        seen = {}
+
+        def fake_result(*args, **kwargs):
+            seen.update(kwargs)
+            return {"ok": True, "stdout": "", "stderr": ""}
+
+        monkeypatch.setattr("rocketdoo.gui.api.docker_ops.run_compose_result", fake_result)
+
+        assert client.post("/api/docker/up").status_code == 200
+        assert "timeout" in seen and seen["timeout"] is None
+
+
 class TestDockerOpsEndpoints:
     """T7 characterization: pins, for each of the 8 POST endpoints in
     gui/api/docker_ops.py, the exact argv and timeout handed to
@@ -303,7 +317,7 @@ class TestDockerOpsEndpoints:
     """
 
     ENDPOINTS = [
-        ("/api/docker/up", None, ["docker", "compose", "up", "-d"], 60),
+        ("/api/docker/up", None, ["docker", "compose", "up", "-d"], None),
         ("/api/docker/down", None, ["docker", "compose", "down"], 60),
         ("/api/docker/restart", None, ["docker", "compose", "restart"], 60),
         ("/api/docker/stop", None, ["docker", "compose", "stop"], 60),
@@ -1438,6 +1452,47 @@ class TestInstanceDeployEndpoint:
         assert "is not configured in instance.yaml" in body["error"]
         assert "project_path" not in fake_deployer
 
+    def _password_environment(self, project_dir, password):
+        (project_dir / ".rkd" / "instance.yaml").write_text(
+            "environments:\n  stage:\n    type: docker\n    vps:\n      host: vps.example.com\n"
+            f"      auth_method: password\n      password: '{password}'\n"
+        )
+
+    @pytest.mark.parametrize("password", ["${INSTANCE_STAGE_PASSWORD}", ""])
+    def test_a_missing_password_answers_without_prompting(self, client, project_dir, fake_deployer, monkeypatch, password):
+        from rocketdoo.core.instance import ssh_utils
+
+        monkeypatch.delenv("INSTANCE_STAGE_PASSWORD", raising=False)
+        monkeypatch.setattr(ssh_utils, "getpass", lambda *a, **k: pytest.fail("getpass must not run"), raising=False)
+        self._password_environment(project_dir, password)
+
+        body = client.post("/api/instances/deploy", json={"env": "stage"}).json()
+
+        assert body["ok"] is False
+        assert body["env"] == "stage"
+        assert "project_path" not in fake_deployer
+        if password:
+            assert "INSTANCE_STAGE_PASSWORD" in body["error"]
+
+    def test_an_exported_password_reaches_the_deployer(self, client, project_dir, fake_deployer, monkeypatch):
+        monkeypatch.setenv("INSTANCE_STAGE_PASSWORD", "secret")
+        self._password_environment(project_dir, "${INSTANCE_STAGE_PASSWORD}")
+
+        body = client.post("/api/instances/deploy", json={"env": "stage"}).json()
+
+        assert body["ok"] is True
+        assert fake_deployer["project_path"] == project_dir
+
+
+class TestDiscoverDepth:
+    @pytest.mark.parametrize(("depth", "status"), [(7, 422), (-1, 422), (6, 200), (0, 200)])
+    def test_max_depth_is_bounded(self, client, tmp_path, depth, status):
+        response = client.post("/api/workspace/discover", json={"base_dir": str(tmp_path), "max_depth": depth})
+
+        assert response.status_code == status
+        if status == 200:
+            assert response.json()["base_dir"] == str(tmp_path)
+
 
 class TestStaticAssets:
     """The SPA's own assets are served by the app, not fetched from a CDN (#296).
@@ -1473,6 +1528,47 @@ class TestStaticAssets:
     def test_an_unknown_static_path_is_not_answered_with_the_page(self, client):
         assert client.get("/static/no-such-asset.js").status_code == 404
 
+    def test_a_nested_static_path_is_a_404(self, client):
+        assert client.get("/static/a/b.js").status_code == 404
+
+    def test_an_unregistered_api_path_is_a_json_404(self, client, app):
+        response = client.get("/api/nope", headers={"X-RKD-Token": app.state.rkd_token})
+
+        assert response.status_code == 404
+        assert response.json() == {"error": "Not found"}
+
+    @pytest.mark.parametrize("path", ["/", "/dashboard", "/static/vue.global.prod.js"])
+    def test_a_matching_etag_answers_304_and_another_answers_200(self, client, path):
+        etag = client.get(path).headers["etag"]
+
+        assert client.get(path, headers={"If-None-Match": etag}).status_code == 304
+        assert client.get(path, headers={"If-None-Match": '"other"'}).status_code == 200
+        assert client.get(path, headers={"If-None-Match": "*"}).status_code == 200
+
+    def test_the_page_is_served_with_the_threadpool_exhausted(self, app):
+        import anyio
+        import anyio.to_thread
+        import httpx
+
+        async def main():
+            limiter = anyio.to_thread.current_default_thread_limiter()
+            limiter.total_tokens = 1
+            holder = object()
+            await limiter.acquire_on_behalf_of(holder)
+            try:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+                    with anyio.fail_after(5):
+                        statuses = [
+                            (await http.get(path)).status_code
+                            for path in ("/", "/dashboard", "/static/vue.global.prod.js", "/health")
+                        ]
+            finally:
+                limiter.release_on_behalf_of(holder)
+            return statuses
+
+        assert anyio.run(main) == [200, 200, 200, 200]
+
 
 class TestInstanceSeedDatabase:
     @pytest.fixture(autouse=True)
@@ -1487,6 +1583,15 @@ class TestInstanceSeedDatabase:
         payload = {"environments": {"stage": self._env(seed_database="dev")}}
         assert client.post("/api/instances/init", json=payload).json()["ok"] is True
         assert client.get("/api/instances").json()["instances"][0]["seed_database"] == "dev"
+
+    def test_an_unusable_remote_path_is_rejected_and_nothing_is_saved(self, client, project_dir):
+        body = client.post(
+            "/api/instances/init", json={"environments": {"stage": self._env(remote_path="/opt/mi odoo")}}
+        ).json()
+
+        assert body["ok"] is False
+        assert "remote_path" in body["error"]
+        assert not (project_dir / ".rkd" / "instance.yaml").exists()
 
     def test_an_environment_without_the_field_still_works(self, client):
         client.post("/api/instances/init", json={"environments": {"stage": self._env()}})
@@ -1818,10 +1923,11 @@ class TestTheDeployRunEndpoint:
         seen = {}
         original = vps.VPSDeployer.__init__
 
-        def _init(self, target_name, config, project_path):
+        def _init(self, target_name, config, project_path, **kwargs):
             seen["backup"] = config.get("backup")
             seen["validations"] = config.get("validations")
-            original(self, target_name, config, project_path)
+            seen["deploy_config"] = kwargs.get("deploy_config")
+            original(self, target_name, config, project_path, **kwargs)
 
         monkeypatch.setattr(vps.VPSDeployer, "__init__", _init)
         monkeypatch.setattr(vps.VPSDeployer, "execute", lambda self, m: DeploymentResult(success=True, message="ok"))
@@ -1830,6 +1936,28 @@ class TestTheDeployRunEndpoint:
 
         assert seen["backup"] == {"enabled": False}
         assert seen["validations"] == {}
+
+    def test_the_whole_yaml_reaches_the_deployer(self, project, monkeypatch):
+        import yaml
+
+        from rocketdoo.core.deploy import vps
+        from rocketdoo.core.deploy.base import DeploymentResult
+
+        self.key.write_text("private")
+        yaml_config = yaml.safe_load((project / ".rkd" / "deploy.yaml").read_text())
+        seen = {}
+        original = vps.VPSDeployer.__init__
+
+        def _init(self, target_name, config, project_path, **kwargs):
+            seen["deploy_config"] = kwargs.get("deploy_config")
+            original(self, target_name, config, project_path, **kwargs)
+
+        monkeypatch.setattr(vps.VPSDeployer, "__init__", _init)
+        monkeypatch.setattr(vps.VPSDeployer, "execute", lambda self, m: DeploymentResult(success=True, message="ok"))
+
+        self._run(dry_run=False)
+
+        assert seen["deploy_config"] == yaml_config
 
     def test_an_unknown_target_is_named(self, project):
         answer = self._run(target="nope", dry_run=True)

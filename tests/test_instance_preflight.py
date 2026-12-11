@@ -1144,3 +1144,38 @@ class TestImportDiskSpaceNotes:
 
     def test_a_measured_filestore_adds_no_note(self):
         assert "not measured" not in _import()["disk space"]["detail"]
+
+
+class TestRemotePathSyntax:
+    def test_local_facts_name_an_unusable_remote_path(self, tmp_path):
+        facts = preflight.local_facts(tmp_path, {**_cfg(), "remote_path": "/opt/mi odoo"}, env="stage")
+        assert facts["invalid_remote_path"] == "/opt/mi odoo"
+
+    def test_a_usable_remote_path_is_not_named(self, tmp_path):
+        assert (
+            preflight.local_facts(tmp_path, {**_cfg(), "remote_path": "/srv/odoo"}, env="stage")["invalid_remote_path"] == ""
+        )
+
+    def test_it_blocks_before_any_ssh(self):
+        local = _local(invalid_remote_path="/opt/x; id")
+        checks = preflight.evaluate(_cfg(), local, env="prod")
+
+        assert _by_name(checks)["remote path syntax"]["ok"] is False
+        assert [c["name"] for c in preflight.blocking(checks)] == ["remote path syntax"]
+
+    def test_an_import_with_an_unusable_destination_dir_blocks(self):
+        dest = _endpoint(dir="/opt/mi odoo/stage")
+        assert _import(dest=dest, remote=None)["remote path syntax"]["ok"] is False
+
+    def test_a_native_import_has_no_dir_to_check(self):
+        dest = _endpoint(type="native")
+        assert _import(dest=dest, source=None, remote=None)["remote path syntax"]["ok"] is True
+
+    def test_run_never_opens_ssh_with_an_unusable_remote_path(self, tmp_path, monkeypatch):
+        def no_ssh(*_a, **_k):
+            raise AssertionError("remote_facts must not run")
+
+        monkeypatch.setattr(preflight, "remote_facts", no_ssh)
+        checks = preflight.run(tmp_path, {}, {**_cfg(), "remote_path": "/"}, env="stage")
+
+        assert "remote path syntax" in [c["name"] for c in preflight.blocking(checks)]

@@ -22,6 +22,7 @@ from rocketdoo.cli_output import print_checks
 from rocketdoo.core import addons_path as local_addons
 from rocketdoo.core.gitman_config import gitman_module_paths, gitman_ssh_hosts
 from rocketdoo.core.traefik import NETWORK as TRAEFIK_NETWORK
+from rocketdoo.core.traefik import router_slug
 
 from . import preflight
 from .config_manager import (
@@ -91,7 +92,7 @@ class DockerInstanceDeployer:
 
         self.pg = PG_PROFILES.get(env_config.get("pg_profile"), PG_PROFILES["small"])
         self.project_name = self._detect_project_name()
-        self.slug = self.project_name.replace("-", "_").replace(" ", "_")
+        self.slug = router_slug(self.project_name)
         self.checks: list[dict] = []
         self._warnings: list[dict] = []
 
@@ -621,7 +622,7 @@ class DockerInstanceDeployer:
                 f'cd "{self.remote_path}/{self.env}"\n'
                 "docker compose up -d db\n"
                 f"for _ in $(seq 1 {_DB_READY_RETRIES}); do\n"
-                f'  if docker compose exec -T db pg_isready -U "{self.db_user}" -q; then break; fi\n'
+                f'  if docker compose exec -T db pg_isready -h 127.0.0.1 -U "{self.db_user}" -q; then break; fi\n'
                 "  sleep 2\n"
                 "done\n"
                 # -d postgres, the database the compose asks the image to

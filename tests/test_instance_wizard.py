@@ -1,5 +1,7 @@
 """The `rkd instance init` wizard: one type per file, and re-running it adds instead of replacing."""
 
+import itertools
+
 import pytest
 import yaml
 from click.testing import CliRunner
@@ -20,7 +22,7 @@ class Script:
         self.asked.append(text)
         for fragment, value in self.answers.items():
             if fragment in text:
-                return value
+                return next(value) if hasattr(value, "__next__") else value
         return default
 
     def asked_about(self, fragment):
@@ -363,3 +365,37 @@ def test_instance_yaml_without_the_field_still_loads_and_the_field_round_trips(t
     old["environments"]["prod"]["seed_database"] = "dev_db"
     mgr.save(old)
     assert mgr.load()["environments"]["prod"]["seed_database"] == "dev_db"
+
+
+def test_an_unusable_remote_path_is_asked_again(wizard):
+    answers = itertools.chain(["/opt/mi odoo", "/opt/x; id"], itertools.repeat("/opt/odoo-ok"))
+    _, script, config = wizard(
+        {**BASE, "Reconfigure prod": False, "Remote base path": answers}, existing={"environments": {"prod": PROD}}
+    )
+
+    assert sum("Remote base path" in text for text in script.asked) == 3
+    assert config["environments"]["stage"]["remote_path"] == "/opt/odoo-ok"
+
+
+@pytest.mark.parametrize(
+    ("path", "bad"),
+    [
+        ("/opt/odoo-stage", False),
+        ("~/odoo", True),
+        ("/", True),
+        ("//", True),
+        ("/.", True),
+        ("/opt/..", True),
+        ("/opt/./odoo/", False),
+        ("/srv/a.b_c-d/e@f+g:h", False),
+        ("/opt/mi odoo", True),
+        ("/opt/x; id > /tmp/out", True),
+        ("/opt/$(id)", True),
+        ("relative/path", True),
+        ("~user/odoo", True),
+        ("", True),
+        ("/opt/x\n", True),
+    ],
+)
+def test_invalid_remote_path(path, bad):
+    assert config_manager.invalid_remote_path(path) is bad

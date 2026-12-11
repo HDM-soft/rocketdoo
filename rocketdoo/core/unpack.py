@@ -383,11 +383,26 @@ def _is_container_running(container_name: str | None) -> bool:
         return False
     try:
         result = subprocess.run(
-            ["docker", "inspect", "--format", "{{.State.Running}}", container_name], capture_output=True, text=True
+            ["docker", "inspect", "--format", "{{.State.Running}}", container_name],
+            capture_output=True,
+            text=True,
+            timeout=_PROBE_TIMEOUT,
         )
         return result.stdout.strip() == "true"
     except Exception:
         return False
+
+
+_PROBE_TIMEOUT = 10
+_QUERY_TIMEOUT = 30
+
+
+def _probe(argv, timeout=_PROBE_TIMEOUT, **kwargs) -> subprocess.CompletedProcess | None:
+    """`subprocess.run` capturing output; None when docker did not answer in time."""
+    try:
+        return subprocess.run(argv, capture_output=True, timeout=timeout, **kwargs)
+    except subprocess.TimeoutExpired:
+        return None
 
 
 def _wait_for_postgres(db_container: str, report: ProgressCallback, max_wait: int = 150) -> bool:
@@ -400,34 +415,23 @@ def _wait_for_postgres(db_container: str, report: ProgressCallback, max_wait: in
     database that never arrived -- the whole reason the ZIP was unpacked.
     60s was enough on an idle machine and not on a busy one; it was how the
     round-trip e2e failed on CI while passing four times in a row locally.
+
+    The probe goes over TCP: the image's entrypoint runs a temporary server
+    during initdb with `listen_addresses=''`, and a socket probe that hits it
+    passes seconds before that server shuts down and the real one starts.
     """
     report(f"Waiting for PostgreSQL to be ready (max {max_wait}s)...")
     for i in range(max_wait):
-        result = subprocess.run(["docker", "exec", db_container, "pg_isready", "-U", "root"], capture_output=True)
+        result = _probe(["docker", "exec", db_container, "pg_isready", "-h", "127.0.0.1", "-U", "root"])
+        if result is None:
+            report(f"Docker did not answer pg_isready within {_PROBE_TIMEOUT}s.", "warn")
+            return False
         if result.returncode == 0:
             report("PostgreSQL is ready.", "ok")
             return True
         time.sleep(1)
         if i % 10 == 9:
             report(f"Still waiting for PostgreSQL... {i + 1}s")
-    return False
-
-
-def _wait_for_odoo_volume(odoo_container: str, report: ProgressCallback, max_wait: int = 90) -> bool:
-    """Polls for /var/lib/odoo, reporting progress every 15s (RF9.3 keeps the
-    cadence). Replaces a fixed sleep: the volume may take a few seconds to
-    mount, especially on first run, and restoring the filestore against a
-    path that is not there yet would silently fail.
-    """
-    for i in range(max_wait):
-        result = subprocess.run(["docker", "exec", odoo_container, "test", "-d", "/var/lib/odoo"], capture_output=True)
-        if result.returncode == 0:
-            report("Odoo volume is ready.", "ok")
-            return True
-        time.sleep(1)
-        if i % 15 == 14:
-            report(f"Still waiting for the Odoo volume... {i + 1}s")
-    report(f"Odoo volume not ready after {max_wait}s.", "warn")
     return False
 
 
@@ -618,7 +622,7 @@ def _clear_generated_assets(db_container: str, db_name: str, report: ProgressCal
     /web/assets/... that render the login page non-functional.
     """
     report("Clearing stale web asset bundles...")
-    result = subprocess.run(
+    result = _probe(
         [
             "docker",
             "exec",
@@ -631,10 +635,12 @@ def _clear_generated_assets(db_container: str, db_name: str, report: ProgressCal
             "-c",
             "DELETE FROM ir_attachment WHERE url LIKE '/web/assets/%';",
         ],
-        capture_output=True,
+        timeout=_QUERY_TIMEOUT,
         text=True,
     )
-    if result.returncode == 0:
+    if result is None:
+        report(f"Clearing asset bundles timed out after {_QUERY_TIMEOUT}s.", "warn")
+    elif result.returncode == 0:
         report("Stale asset bundles cleared (Odoo will regenerate them).", "ok")
     else:
         report(f"Could not clear asset bundles: {result.stderr.strip()[:200]}", "warn")
@@ -647,7 +653,7 @@ def _launch_environment(project_dir: Path, build: bool, report: ProgressCallback
     """
     args = ["up", "-d"] + (["--build"] if build else [])
     report(f"Starting environment: docker compose {' '.join(args)}")
-    return run_compose(*args, cwd=project_dir) == 0
+    return run_compose(*args, cwd=project_dir, timeout=None) == 0
 
 
 def _launch_db_only(project_dir: Path, report: ProgressCallback) -> bool:
@@ -671,7 +677,9 @@ def _init_odoo_volume(project_dir: Path, web_container: str, report: ProgressCal
     time.sleep(3)
     ready = False
     for _ in range(30):
-        result = subprocess.run(["docker", "exec", web_container, "test", "-d", "/var/lib/odoo"], capture_output=True)
+        result = _probe(["docker", "exec", web_container, "test", "-d", "/var/lib/odoo"])
+        if result is None:
+            break
         if result.returncode == 0:
             ready = True
             break
@@ -684,7 +692,9 @@ def _capture_logs_tail(container_name: str, lines: int = 30) -> list[str]:
     """The last lines of a container's combined stdout/stderr, for a failure
     report to show without a caller needing its own terminal (RF9.4).
     """
-    result = subprocess.run(["docker", "logs", "--tail", str(lines), container_name], capture_output=True, text=True)
+    result = _probe(["docker", "logs", "--tail", str(lines), container_name], timeout=_QUERY_TIMEOUT, text=True)
+    if result is None:
+        return []
     output = ((result.stdout or "") + (result.stderr or "")).strip()
     return output.splitlines() if output else []
 

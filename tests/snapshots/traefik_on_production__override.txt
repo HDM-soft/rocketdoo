@@ -17,11 +17,6 @@ services:
       - "traefik.http.routers.demo_project.tls.certresolver=letsencrypt"
       - "traefik.http.routers.demo_project.service=demo_project-svc"
       - "traefik.http.services.demo_project-svc.loadbalancer.server.port=8069"
-      - "traefik.http.routers.demo_project-lp.rule=Host(`prod.example.com`) && (PathPrefix(`/longpolling`) || PathPrefix(`/websocket`))"
-      - "traefik.http.routers.demo_project-lp.entrypoints=websecure"
-      - "traefik.http.routers.demo_project-lp.tls.certresolver=letsencrypt"
-      - "traefik.http.routers.demo_project-lp.service=demo_project-lp-svc"
-      - "traefik.http.services.demo_project-lp-svc.loadbalancer.server.port=8072"
 
   db:
     networks:

@@ -27,7 +27,7 @@ class ModulePackager:
             exclude_patterns: File patterns to exclude from packaging
         """
         self.project_path = Path(project_path)
-        self.exclude_patterns = exclude_patterns or self._get_default_excludes()
+        self.exclude_patterns = self._get_default_excludes() + list(exclude_patterns or [])
 
     def _get_default_excludes(self) -> List[str]:
         """Returns default file patterns to exclude"""
@@ -51,6 +51,7 @@ class ModulePackager:
             ".idea",
             "node_modules",
             ".env",
+            "*.env",
             "*.local",
         ]
 
