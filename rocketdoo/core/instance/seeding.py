@@ -18,7 +18,15 @@ from rocketdoo.core.project_info import read_docker_compose
 
 from . import preflight
 from .db_import import export_script, facts_script, inspect_file, parse_filestore, stage_file
-from .db_seed import DUMP_FILE, FILESTORE_FILE, IGNORED_STATEMENTS, RESTORE_WARNING, parse_state
+from .db_seed import (
+    DUMP_FILE,
+    FILESTORE_FILE,
+    IGNORED_STATEMENTS,
+    NEUTRALIZE_SKIPPED,
+    RESTORE_WARNING,
+    parse_state,
+    runs_odoo_neutralize,
+)
 
 RunScript = Callable[[str, int], tuple[int, str, str]]
 
@@ -36,6 +44,15 @@ _PRIVATE_COPY = ["--chmod=D700,F600"]
 
 def _warning(name: str, detail: str, hint: str) -> dict:
     return {"name": name, "level": "warn", "ok": False, "detail": detail, "hint": hint}
+
+
+def _neutralize_warning(name: str, db_name: str) -> dict:
+    return _warning(
+        name,
+        f"Odoo's own neutralization did not run on '{db_name}': only rkd's list was applied",
+        "odoo neutralize exists from Odoo 16. Check the integrations of third-party modules by hand, "
+        "or fix odoo_version in .rkd/instance.yaml if the series is another.",
+    )
 
 
 def seed(
@@ -113,16 +130,19 @@ def seed(
     if rc != 0:
         console.print("[red]✗ The restore failed[/red]")
         return False, []
+    warnings = []
     if RESTORE_WARNING in err:
-        return True, [
+        warnings.append(
             _warning(
                 "seed restore",
                 f"pg_restore reported errors restoring '{source_db}' as '{db_name}' and ignored some statements",
                 "Usually roles and ACLs that --no-owner/--no-acl skip, but it can also be lost data: read the "
                 "pg_restore output above and compare the instance with the local database.",
             )
-        ]
-    return True, []
+        )
+    if NEUTRALIZE_SKIPPED in err:
+        warnings.append(_neutralize_warning("seed neutralize", db_name))
+    return True, warnings
 
 
 def _describe_import(dest: dict, source: dict | None, file: Path | None, console: Console) -> None:
@@ -131,6 +151,8 @@ def _describe_import(dest: dict, source: dict | None, file: Path | None, console
     console.print(f"  - stop Odoo on {dest['env']}, replace its database and filestore, start Odoo again")
     if dest["env"] == "stage":
         console.print("  - neutralize it: crons, outgoing and incoming mail and payment providers off")
+        if runs_odoo_neutralize(dest["env"], dest["odoo_version"]):
+            console.print("  - run odoo neutralize")
     console.print("  - regenerate database.uuid, archive the Mailpit mail server, clear the compiled web assets")
     console.print("[dim]  Nothing was changed.[/dim]")
 
@@ -202,6 +224,7 @@ def run_import(
             db_name=dest["db_name"],
             db_user=dest["db_user"],
             domain=domain,
+            odoo_version=dest["odoo_version"],
             has_filestore=has_filestore,
             replace=True,
             dump_format=dump_format,
@@ -226,4 +249,6 @@ def run_import(
                 "and compare the instance with the source.",
             )
         )
+    if NEUTRALIZE_SKIPPED in err:
+        warnings.append(_neutralize_warning("import neutralize", dest["db_name"]))
     return verify(), [*checks, *warnings]

@@ -15,7 +15,7 @@ Odoo Development Framework
    - "Horacio Montaño"
 
 ## Version: 
-   - "3.19.0"
+   - "3.20.0"
 
 ----------------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -473,7 +473,7 @@ Three things worth knowing before you use it:
 
 - **It happens once per environment.** The deploy writes a marker inside the restored database, so a redeploy never restores again. Seeding a second time means dropping the database on the VPS by hand — deliberately, because the alternative is a flag that overwrites a client's production with a development dump.
 - **An existing database is never overwritten.** If the target already holds an Odoo that rkd did not seed, the deploy refuses and says so.
-- **What gets neutralized depends on the target.** Both regenerate the database UUID and disable the Mailpit mail server (it points at a host that does not exist on the VPS, and leaving it would make every outgoing mail fail silently). Only **staging** also disables the scheduled actions, the mail servers and the payment providers — doing that to **production** would switch off the crons of the instance you are launching.
+- **What gets neutralized depends on the target.** Both regenerate the database UUID and disable the Mailpit mail server (it points at a host that does not exist on the VPS, and leaving it would make every outgoing mail fail silently). Only **staging** also disables the scheduled actions, the mail servers and the payment providers — doing that to **production** would switch off the crons of the instance you are launching. Towards staging, from Odoo 16, the deploy also runs Odoo's own `odoo neutralize` (the `neutralize.sql` of every installed module and the neutralized-database mark). Odoo 15 has no such command, and a series rkd cannot read is treated the same way: the deploy (and `rkd instance import-db`) says so and only rkd's list is applied.
 
 **The reverse proxy (3.12.0):** the deployed compose only *exposes* Odoo's port and labels it for Traefik — nothing is published to the host. Without a Traefik on the `traefik-public` network your domain answers nothing, even though the deploy finishes green. `rkd instance traefik --env <stage|prod>` installs it, once per host, from the same configuration `rkd traefik` renders locally:
 

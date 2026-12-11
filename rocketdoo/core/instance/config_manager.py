@@ -160,6 +160,12 @@ def invalid_identifiers(*names: str) -> list[str]:
     return [name for name in names if not DB_IDENTIFIER.fullmatch(name)]
 
 
+def major_version(value) -> int:
+    """The leading integer of a version string such as `17.0`; 0 when there is none."""
+    match = re.match(r"\d+", str(value or ""))
+    return int(match.group()) if match else 0
+
+
 def merge_environments(existing: dict, updates: dict) -> dict:
     """The configuration `existing` with each environment in `updates` added or replaced.
 

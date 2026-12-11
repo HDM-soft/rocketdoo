@@ -114,14 +114,14 @@ def dumps(monkeypatch):
     return taken
 
 
-def _deploy(kind, tmp_path, monkeypatch, vps, *, dry_run=False, **overrides):
+def _deploy(kind, tmp_path, monkeypatch, vps, *, dry_run=False, env="prod", **overrides):
     (tmp_path / "addons").mkdir(exist_ok=True)
     if kind == "docker":
         monkeypatch.setattr(deployer_docker.subprocess, "run", vps)
-        deployer = deployer_docker.DockerInstanceDeployer("prod", _docker_cfg(**overrides), tmp_path)
+        deployer = deployer_docker.DockerInstanceDeployer(env, _docker_cfg(**overrides), tmp_path)
     else:
         monkeypatch.setattr(deployer_native.subprocess, "run", vps)
-        deployer = deployer_native.NativeInstanceDeployer("prod", _native_cfg(**overrides), tmp_path)
+        deployer = deployer_native.NativeInstanceDeployer(env, _native_cfg(**overrides), tmp_path)
     return deployer, deployer.deploy(dry_run=dry_run)
 
 
@@ -224,6 +224,31 @@ class TestRestoreWarning:
         deployer, _ = _deploy(kind, tmp_path, monkeypatch, _Vps(state="absent"), seed_database="dev_db")
 
         assert not [c for c in deployer.checks if c["name"] == "seed restore"]
+
+
+@KINDS
+class TestOdooNeutralize:
+    def test_stage_runs_it_from_sixteen(self, kind, tmp_path, monkeypatch, dumps):
+        vps = _Vps(state="absent")
+        _deploy(kind, tmp_path, monkeypatch, vps, env="stage", seed_database="dev_db", odoo_version="18.0")
+
+        assert "odoo neutralize" in vps.scripts("pg_restore")[0]
+
+    def test_prod_never_runs_it(self, kind, tmp_path, monkeypatch, dumps):
+        vps = _Vps(state="absent")
+        _deploy(kind, tmp_path, monkeypatch, vps, seed_database="dev_db", odoo_version="18.0")
+
+        assert "odoo neutralize" not in vps.scripts("pg_restore")[0]
+
+    def test_a_series_without_it_warns_in_the_final_panel(self, kind, tmp_path, monkeypatch, dumps, capsys):
+        vps = _Vps(state="absent", restore_stderr=db_seed.NEUTRALIZE_SKIPPED + "\n")
+        deployer, ok = _deploy(kind, tmp_path, monkeypatch, vps, env="stage", seed_database="dev_db", odoo_version="15.0")
+
+        assert ok
+        assert "odoo neutralize -" not in vps.scripts("pg_restore")[0]
+        assert "seed neutralize" in [c["name"] for c in deployer.checks]
+        shown = capsys.readouterr().out
+        assert shown.rindex("seed neutralize") > shown.index("Warnings from the deploy")
 
 
 _DOCKER_STUB = (
