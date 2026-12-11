@@ -69,7 +69,8 @@ def ensure_gitignore(project_root: Path) -> tuple[str, list[str]]:
         'ok'      — already covered, nothing written
 
     An existing .gitignore is never overwritten: user rules are preserved and
-    only the missing sensitive entries are appended.
+    only the missing sensitive entries are appended, plus the negations a rule
+    the user already wrote needs (`!*.env.example` under `*.env`).
     """
     project_root = Path(project_root)
     gitignore = project_root / ".gitignore"
@@ -78,18 +79,27 @@ def ensure_gitignore(project_root: Path) -> tuple[str, list[str]]:
         gitignore.write_text(template_content())
         return "created", [pat for pat, _ in SENSITIVE_ENTRIES]
 
+    current = gitignore.read_text()
+    present = _entries(current)
     missing = missing_entries(project_root)
-    if not missing:
+    negations = [
+        f"!{exception}"
+        for pat, exceptions in SENSITIVE_EXCEPTIONS.items()
+        if pat in present
+        for exception in exceptions
+        if f"!{exception}" not in present
+    ]
+    if not missing and not negations:
         return "ok", []
 
-    current = gitignore.read_text()
     block = ["", "# ─── Added by Rocketdoo: secrets that must not be committed ───"]
     for pat, _ in missing:
         block.append(pat)
         block += [f"!{exception}" for exception in SENSITIVE_EXCEPTIONS.get(pat, ())]
+    block += negations
     suffix = "\n".join(block) + "\n"
     gitignore.write_text(current if current.endswith("\n") else current + "\n")
     with gitignore.open("a") as fh:
         fh.write(suffix)
 
-    return "appended", [pat for pat, _ in missing]
+    return "appended", [pat for pat, _ in missing] + negations
