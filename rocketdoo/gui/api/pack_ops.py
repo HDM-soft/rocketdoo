@@ -69,6 +69,8 @@ class PackRequest(BaseModel):
 class UnpackRequest(BaseModel):
     ssh_key: Optional[str] = None
     use_ssh: bool = False
+    restore: bool = True
+    build: bool = False
 
 
 @router.post("/pack")
@@ -180,6 +182,8 @@ def unpack(body: UnpackRequest = UnpackRequest(), root: Path = Depends(project_r
             # validator rejects stopped restoring at all.
             project_name=(info["project"]["suggested_name"] if info["project"]["conflict"] else None),
             ssh_key=body.ssh_key if body.use_ssh else None,
+            restore=body.restore,
+            build=body.build,
             on_progress=_collect,
         )
     except core_unpack.UnpackError as exc:

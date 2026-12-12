@@ -138,6 +138,17 @@ class TestMailServers:
             {"id": 2, "name": "Prod SMTP", "sequence": 10, "smtp_host": "smtp.example.com", "active": False},
         ]
 
+    def test_the_compose_data_chooses_the_container(self, monkeypatch):
+        seen = {}
+
+        def _run(argv, **kwargs):
+            seen["argv"] = argv
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        monkeypatch.setattr(odoo_db.subprocess, "run", _run)
+        odoo_db.mail_servers("dev", {"services": {"db": {"container_name": "other-db"}}})
+        assert seen["argv"][2] == "other-db"
+
     def test_a_malformed_row_is_discarded(self, monkeypatch):
         monkeypatch.setattr(odoo_db, "db_container", lambda compose_data=None: "proj-db-1")
         _patch_run(

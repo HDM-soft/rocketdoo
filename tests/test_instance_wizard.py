@@ -399,3 +399,11 @@ def test_an_unusable_remote_path_is_asked_again(wizard):
 )
 def test_invalid_remote_path(path, bad):
     assert config_manager.invalid_remote_path(path) is bad
+
+
+def test_password_variable_name_is_asked_again_until_it_is_an_identifier(wizard):
+    names = itertools.chain(["my-pass", "1PASS"], itertools.repeat("STAGE_PASS"))
+    _, script, config = wizard({**BASE, "Password env variable name": names}, existing={"environments": {"prod": PROD}})
+
+    assert sum("Password env variable name" in text for text in script.asked) == 3
+    assert config["environments"]["stage"]["vps"]["password"] == "${STAGE_PASS}"

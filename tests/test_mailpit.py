@@ -3,6 +3,8 @@ the public read functions added for the GUI (is_enabled/status) and the
 callback equivalence required of every core/ action function (CA3).
 """
 
+import pytest
+
 from rocketdoo.core.mailpit import MailpitError, disable, enable, is_enabled, status
 from rocketdoo.core.service import ServiceError
 
@@ -192,3 +194,68 @@ class TestComposeTimeouts:
         project = _scaffolded_project(tmp_path)
 
         assert enable(project)["restarted"] is True
+
+
+class TestMailServerReport:
+    ROW = {"id": 1, "name": "Mailpit (rkd)", "sequence": 1, "smtp_host": "mailpit", "active": True}
+
+    def report(self, monkeypatch, tmp_path, *, databases=(["dev"], ""), servers=None, db=None):
+        import rocketdoo.core.mailpit as mailpit
+
+        monkeypatch.setattr(mailpit, "databases_result", lambda *a, **k: databases)
+        seen = []
+
+        def fake(target, compose_data=None):
+            seen.append((target, compose_data))
+            return servers if servers is not None else ([], "")
+
+        monkeypatch.setattr(mailpit, "mail_servers", fake)
+        return mailpit.mail_server_report(tmp_path, db), seen
+
+    def test_no_database_is_an_error_not_an_exception(self, monkeypatch, tmp_path):
+        report, seen = self.report(monkeypatch, tmp_path, databases=([], "no database container configured"))
+        assert report["db"] is None and report["db_error"] == "no database container configured"
+        assert report["mail_server"] is None and seen == []
+
+    def test_two_databases_without_one_chosen_asks_for_it(self, monkeypatch, tmp_path):
+        report, _ = self.report(monkeypatch, tmp_path, databases=(["a", "b"], ""))
+        assert "re-run with --db" in report["db_error"] and report["db"] is None
+
+    def test_an_unknown_database_is_an_error(self, monkeypatch, tmp_path):
+        report, _ = self.report(monkeypatch, tmp_path, databases=(["a", "b"], ""), db="c")
+        assert "'c' not found" in report["db_error"]
+
+    def test_the_chosen_database_is_the_one_queried(self, monkeypatch, tmp_path):
+        report, seen = self.report(monkeypatch, tmp_path, databases=(["a", "b"], ""), db="b", servers=([self.ROW], ""))
+        assert report["db"] == "b" and seen[0][0] == "b"
+
+    @pytest.mark.parametrize(
+        ("rows", "expected"),
+        [
+            ([{**ROW, "active": True}], "active"),
+            ([{**ROW, "active": False}], "archived"),
+            ([], "missing"),
+        ],
+    )
+    def test_the_state_of_the_rocketdoo_row(self, monkeypatch, tmp_path, rows, expected):
+        report, _ = self.report(monkeypatch, tmp_path, servers=(rows, ""))
+        assert report["mail_server"] == expected and report["db_error"] == ""
+
+    def test_an_active_server_that_may_win_on_sequence_is_outranking(self, monkeypatch, tmp_path):
+        other = {"id": 2, "name": "Prod", "sequence": 1, "smtp_host": "smtp.x", "active": True}
+        report, _ = self.report(monkeypatch, tmp_path, servers=([self.ROW, other], ""))
+        assert report["outranking"] == ["Prod"] and report["other_servers"] == [{"name": "Prod", "sequence": 1}]
+
+    def test_a_server_with_a_higher_sequence_is_only_listed(self, monkeypatch, tmp_path):
+        other = {"id": 2, "name": "Prod", "sequence": 10, "smtp_host": "smtp.x", "active": True}
+        report, _ = self.report(monkeypatch, tmp_path, servers=([self.ROW, other], ""))
+        assert report["outranking"] == [] and report["other_servers"] == [{"name": "Prod", "sequence": 10}]
+
+    def test_an_inactive_server_is_ignored(self, monkeypatch, tmp_path):
+        other = {"id": 2, "name": "Prod", "sequence": 1, "smtp_host": "smtp.x", "active": False}
+        report, _ = self.report(monkeypatch, tmp_path, servers=([self.ROW, other], ""))
+        assert report["other_servers"] == [] and report["outranking"] == []
+
+    def test_a_failed_query_keeps_the_database_and_reports_why(self, monkeypatch, tmp_path):
+        report, _ = self.report(monkeypatch, tmp_path, servers=([], "permission denied"))
+        assert report["db"] == "dev" and report["db_error"] == "permission denied" and report["mail_server"] is None

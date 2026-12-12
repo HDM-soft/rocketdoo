@@ -53,7 +53,7 @@ function useTypedToken(reload) {
 
 /* ── Router (hash) ───────────────────────────────────────────────────────── */
 // The hash never reaches the server and does not mix with `?token=`.
-const TABS = ['summary', 'containers', 'modules', 'services', 'instances', 'deploy', 'share', 'settings']
+const TABS = ['summary', 'containers', 'modules', 'services', 'instances', 'deploy', 'history', 'share', 'settings']
 
 function parseHash() {
   const parts = location.hash.replace(/^#\/?/, '').split('/')
@@ -83,7 +83,7 @@ const currentProject = computed(() => route.value.project || '')
 
 /* ── API ─────────────────────────────────────────────────────────────────── */
 // Endpoints that act on no project; every other path carries the project named by the route.
-const GLOBAL_PATHS = ['/workspace', '/version', '/docker/logs', '/ws/logs', '/setup/ssh-keys', '/setup/profiles', '/setup/port']
+const GLOBAL_PATHS = ['/workspace', '/version', '/docker/logs', '/ws/logs', '/setup/ssh-keys', '/setup/profiles', '/setup/port', '/help']
 
 function withProject(path, project) {
   if (!project || GLOBAL_PATHS.some(p => path.startsWith(p))) return path
@@ -113,6 +113,9 @@ const api = {
   },
   async post(p, b = {}, project = currentProject.value) {
     return (await request('POST', p, b, project)).json()
+  },
+  async patch(p, b = {}, project = currentProject.value) {
+    return (await request('PATCH', p, b, project)).json()
   },
   async probe(p, project = currentProject.value) {
     const r = await request('GET', p, null, project)
@@ -797,25 +800,43 @@ const SummaryTab = {
 const Containers = {
   components: { ServiceTable, DockerTerminal },
   setup() {
-    const downRunning = ref(false)
+    const termAction = ref('')
+    const termLabels = { down: 'docker compose down', 'down-volumes': 'docker compose down -v', pull: 'docker compose pull' }
     async function bringDown() {
       const ok = await ask({
         title: t('downTitle'), message: t('downMessage'), confirm: t('down'), danger: true,
       })
-      if (ok) downRunning.value = true
+      if (ok) termAction.value = 'down'
     }
-    function downDone() { loadProjectContext() }
-    function closeDown() { downRunning.value = false; loadProjectContext() }
+    function projectFolder() { return String(currentProject.value || '').split(/[\\/]/).filter(Boolean).pop() || '' }
+    async function bringDownWithVolumes() {
+      if (!(psummary.value && psummary.value.name) && !projectFolder()) return
+      const ok = await ask({
+        title: t('downVolumesTitle'), message: t('downVolumesMessage'), confirm: t('downVolumes'), danger: true,
+        typed: (psummary.value && psummary.value.name) || projectFolder(),
+      })
+      if (ok) termAction.value = 'down-volumes'
+    }
+    function pullImages() { termAction.value = 'pull' }
+    function termDone() { loadProjectContext() }
+    function closeTerm() { termAction.value = ''; loadProjectContext() }
     onActivated(loadProjectContext)
-    return { ctrs, busy: projBusy, loaded: projLoaded, load: loadProjectContext, downRunning, bringDown, downDone, closeDown, I }
+    return { ctrs, busy: projBusy, loaded: projLoaded, load: loadProjectContext, termAction, termLabels, bringDown, bringDownWithVolumes,
+             pullImages, termDone, closeTerm, I }
   },
   template: `
   <div class="page fade-in">
     <div class="page-header">
       <div><h2 class="page-title">{{ $t('containersTitle') }}</h2><div class="page-sub">{{ $t('containersSubtitle') }}</div></div>
-      <div style="display:flex;gap:8px;">
-        <button class="btn btn-danger" @click="bringDown" :disabled="downRunning">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-ghost" @click="pullImages" :disabled="!!termAction">
+          <span v-html="I.deploy"></span> {{ $t('pullImages') }}
+        </button>
+        <button class="btn btn-danger" @click="bringDown" :disabled="!!termAction">
           <span v-html="I.x"></span> {{ $t('down') }}
+        </button>
+        <button class="btn btn-danger" @click="bringDownWithVolumes" :disabled="!!termAction">
+          <span v-html="I.x"></span> {{ $t('downVolumes') }}
         </button>
         <button class="btn btn-ghost" @click="load" :disabled="busy">
           <span v-html="I.refresh" :class="busy?'spin':''"></span> {{ $t('refresh') }}
@@ -823,8 +844,8 @@ const Containers = {
       </div>
     </div>
 
-    <div v-if="downRunning" style="margin-bottom:20px;">
-      <DockerTerminal url="/ws/docker/down" label="docker compose down" @done="downDone" @close="closeDown" />
+    <div v-if="termAction" style="margin-bottom:20px;">
+      <DockerTerminal :key="termAction" :url="'/ws/docker/'+termAction" :label="termLabels[termAction]" @done="termDone" @close="closeTerm" />
     </div>
 
     <div v-if="busy && !loaded" style="text-align:center;padding:80px 0;color:var(--mu);">
@@ -1232,6 +1253,118 @@ const Modules = {
 /* ══════════════════════════════════════════════════════════════════════════
    INSTANCES
 ══════════════════════════════════════════════════════════════════════════ */
+const ENV_FIELDS = [
+  'type', 'host', 'port', 'user', 'auth_method', 'ssh_key', 'password_ref', 'odoo_version', 'odoo_tag', 'domain', 'email',
+  'db_user', 'db_name', 'db_version', 'pg_profile', 'use_enterprise', 'use_gitman', 'gitman_config', 'proxy_mode', 'remote_path',
+]
+
+const EnvForm = {
+  props: { env: { type: String, required: true }, initial: { type: Object, default: null } },
+  emits: ['saved', 'close'],
+  setup(props, { emit }) {
+    const blank = {
+      type: 'docker', host: '', port: 22, user: 'ubuntu', auth_method: 'ssh_key', ssh_key: '', password_ref: '',
+      odoo_version: (psummary.value && psummary.value.odoo_version) || '17.0', odoo_tag: '', domain: '', email: '',
+      db_user: '', db_name: '', db_version: (psummary.value && psummary.value.db_version) || '16', pg_profile: 'small',
+      use_enterprise: false, use_gitman: false, gitman_config: '', proxy_mode: false, remote_path: '',
+    }
+    const form = ref(Object.fromEntries(ENV_FIELDS.map(k => [k, props.initial ? props.initial[k] : blank[k]])))
+    const sshKeys = ref([])
+    const busy = ref(false)
+    const passwordPlaceholder = '$' + '{INSTANCE_' + props.env.toUpperCase() + '_PASSWORD}'
+    const docker = computed(() => form.value.type === 'docker')
+
+    function changes() {
+      const out = {}
+      for (const k of ENV_FIELDS) {
+        const value = k === 'port' ? Number(form.value[k]) : form.value[k]
+        if (value !== (k === 'port' ? Number(props.initial[k]) : props.initial[k])) out[k] = value
+      }
+      const unused = form.value.auth_method === 'password' ? 'ssh_key' : 'password_ref'
+      if (out.auth_method) out[unused] = ''
+      else delete out[unused]
+      return out
+    }
+
+    function newEnvironment() {
+      const unused = form.value.auth_method === 'password' ? 'ssh_key' : 'password_ref'
+      return { ...form.value, port: Number(form.value.port), [unused]: '' }
+    }
+
+    async function save() {
+      let r
+      busy.value = true
+      try {
+        if (!props.initial) {
+          r = await api.post('/instances/init', { environments: { [props.env]: newEnvironment() } })
+        } else {
+          const diff = changes()
+          if (!Object.keys(diff).length) { notify(t('nothingToChange')); return }
+          r = await api.patch('/instances/' + encodeURIComponent(props.env), diff)
+        }
+      } catch (e) { notify(e.message, 'err'); return } finally { busy.value = false }
+      if (!r.ok) { notify(r.error || t('loadFailed'), 'err'); return }
+      notify(t('envSaved', { env: props.env }))
+      const missing = Array.isArray(r.incomplete) ? r.incomplete : Object.values(r.incomplete || {}).flat()
+      if (missing.length) notify(t('envIncomplete', { fields: missing.join(', ') }), 'err')
+      emit('saved')
+    }
+
+    onMounted(async () => {
+      try { sshKeys.value = (await api.get('/setup/ssh-keys')).keys || [] } catch (e) { sshKeys.value = [] }
+      if (!props.initial && sshKeys.value.length) form.value.ssh_key = '~/.ssh/' + sshKeys.value[0]
+    })
+    return { form, sshKeys, busy, docker, passwordPlaceholder, save, I }
+  },
+  template: `
+  <div class="card" style="margin-bottom:18px;">
+    <h3 class="section-title">{{ initial ? $t('envEditTitle', { env: env }) : $t('envAddTitle', { env: env }) }}</h3>
+    <div class="form-grid">
+      <div><label class="form-label" for="ef-type">{{ $t('deploymentLabel') }}</label>
+        <select id="ef-type" v-model="form.type" class="input"><option value="docker">docker</option><option value="native">native</option></select></div>
+      <div><label class="form-label" for="ef-host">{{ $t('hostIpLabel') }}</label><input id="ef-host" v-model="form.host" class="input" type="text"></div>
+      <div><label class="form-label" for="ef-port">{{ $t('sshPortLabel') }}</label><input id="ef-port" v-model.number="form.port" class="input" type="number" min="1" max="65535"></div>
+      <div><label class="form-label" for="ef-user">{{ $t('userLabel') }}</label><input id="ef-user" v-model="form.user" class="input" type="text"></div>
+      <div><label class="form-label" for="ef-auth">{{ $t('authMethodLabel') }}</label>
+        <select id="ef-auth" v-model="form.auth_method" class="input">
+          <option value="ssh_key">{{ $t('authSshKey') }}</option><option value="password">{{ $t('authPassword') }}</option>
+        </select></div>
+      <div v-if="form.auth_method==='ssh_key'">
+        <label class="form-label" for="ef-key">{{ $t('sshKeyFromDir') }}</label>
+        <select v-if="sshKeys.length" id="ef-key" v-model="form.ssh_key" class="input">
+          <option v-for="k in sshKeys" :key="k" :value="'~/.ssh/' + k">{{ k }}</option>
+          <option v-if="form.ssh_key && !sshKeys.some(k => '~/.ssh/' + k === form.ssh_key)" :value="form.ssh_key">{{ form.ssh_key }}</option>
+        </select>
+        <input v-else id="ef-key" v-model="form.ssh_key" class="input" type="text" :placeholder="$t('sshKeyPathPlaceholder')">
+      </div>
+      <div v-else><label class="form-label" for="ef-pass">{{ $t('passwordRefLabel') }}</label>
+        <input id="ef-pass" v-model="form.password_ref" class="input" type="text" :placeholder="passwordPlaceholder"></div>
+      <div><label class="form-label" for="ef-odoo">{{ $t('odooVersionLabel') }}</label><input id="ef-odoo" v-model="form.odoo_version" class="input" type="text"></div>
+      <div v-if="docker"><label class="form-label" for="ef-tag">{{ $t('odooTagLabel') }}</label><input id="ef-tag" v-model="form.odoo_tag" class="input" type="text"></div>
+      <div v-if="docker"><label class="form-label" for="ef-domain">{{ $t('domain') }}</label><input id="ef-domain" v-model="form.domain" class="input" type="text"></div>
+      <div v-if="docker"><label class="form-label" for="ef-email">{{ $t('letsEncryptEmail') }}</label><input id="ef-email" v-model="form.email" class="input" type="text"></div>
+      <div><label class="form-label" for="ef-path">{{ $t('remotePathLabel') }}</label><input id="ef-path" v-model="form.remote_path" class="input" type="text"></div>
+      <div><label class="form-label" for="ef-dbuser">{{ $t('dbUserLabel') }}</label><input id="ef-dbuser" v-model="form.db_user" class="input" type="text"></div>
+      <div><label class="form-label" for="ef-dbname">{{ $t('dbNameLabel') }}</label><input id="ef-dbname" v-model="form.db_name" class="input" type="text"></div>
+      <div v-if="docker"><label class="form-label" for="ef-dbver">{{ $t('postgresqlVersionLabel') }}</label><input id="ef-dbver" v-model="form.db_version" class="input" type="text"></div>
+      <div v-if="docker"><label class="form-label" for="ef-profile">{{ $t('pgProfileLabel') }}</label>
+        <select id="ef-profile" v-model="form.pg_profile" class="input"><option v-for="p in ['small', 'medium', 'large']" :key="p" :value="p">{{ p }}</option></select></div>
+      <div v-if="form.use_gitman"><label class="form-label" for="ef-gitman">{{ $t('gitmanConfigLabel') }}</label><input id="ef-gitman" v-model="form.gitman_config" class="input" type="text" placeholder="gitman.yaml"></div>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:18px;margin:14px 0;font-size:13px;color:var(--mu);">
+      <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" v-model="form.use_enterprise" style="accent-color:var(--br);"> {{ $t('useEnterpriseLabel') }}</label>
+      <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" v-model="form.use_gitman" style="accent-color:var(--br);"> {{ $t('useGitmanLabel') }}</label>
+      <label v-if="!docker" style="display:flex;align-items:center;gap:6px;"><input type="checkbox" v-model="form.proxy_mode" style="accent-color:var(--br);"> {{ $t('proxyModeLabel') }}</label>
+    </div>
+    <div style="display:flex;gap:10px;border-top:1px solid var(--ln);padding-top:12px;">
+      <button type="button" class="btn btn-primary" :disabled="busy" @click="save">
+        <span v-html="busy?I.spin:I.check" :class="busy?'spin':''"></span> {{ $t('saveChanges') }}
+      </button>
+      <button type="button" class="btn btn-ghost" :disabled="busy" @click="$emit('close')">{{ $t('cancel') }}</button>
+    </div>
+  </div>`
+}
+
 const Instances = {
   setup() {
     const inst  = ref([])
@@ -1245,6 +1378,14 @@ const Instances = {
     const importPath = ref({})
     const importing  = ref(null)
     const importUrl  = ref('')
+    const installing = ref(null)
+    const installUrl = ref('')
+    const formEnv = ref('')
+    const formInitial = ref(null)
+    const missingEnvs = computed(() => ['stage', 'prod'].filter(e => !inst.value.some(i => i.env === e)))
+    function openForm(env, initial) { formEnv.value = env; formInitial.value = initial }
+    function closeForm() { formEnv.value = ''; formInitial.value = null }
+    function onSaved() { closeForm(); load() }
 
     async function load() {
       busy.value = true
@@ -1296,7 +1437,7 @@ const Instances = {
       return others(i).length ? others(i)[0].env : ''
     }
     function canImport(i) {
-      return !importing.value && !deploying.value && (importSource(i) !== '' || !!(importPath.value[i.env] || '').trim())
+      return !importing.value && !deploying.value && !installing.value && (importSource(i) !== '' || !!(importPath.value[i.env] || '').trim())
     }
     async function importDb(i) {
       const env = i.env
@@ -1313,6 +1454,19 @@ const Instances = {
       importing.value = env
       if (!dry.value[env]) window.addEventListener('beforeunload', warnBeforeUnload)
     }
+    async function installTraefik(i) {
+      if (!await ask({
+        title: t('traefikInstallTitle', { env: i.env }),
+        message: t('traefikInstallConfirm', { host: i.host }),
+        confirm: t('traefikInstall'),
+      })) return
+      installUrl.value = '/ws/instance/traefik?env=' + encodeURIComponent(i.env)
+      installing.value = i.env
+    }
+    function onInstallDone(code) {
+      notify(code === 0 ? t('traefikInstalled', { env: installing.value }) : t('traefikInstallFailed', { env: installing.value }), code === 0 ? 'ok' : 'err')
+    }
+    function closeInstall() { installing.value = null; installUrl.value = '' }
     function warnBeforeUnload(e) { e.preventDefault(); e.returnValue = '' }
     function onImportDone(code) {
       window.removeEventListener('beforeunload', warnBeforeUnload)
@@ -1327,28 +1481,36 @@ const Instances = {
     onUnmounted(() => window.removeEventListener('beforeunload', warnBeforeUnload))
     onActivated(load)
     return { inst, busy, deploying, deployUrl, onDeployDone, closeDeploy, dry, dbs, dbsError, load, deploy, setSeed, I,
+             installing, installUrl, installTraefik, onInstallDone, closeInstall,
+             formEnv, formInitial, missingEnvs, openForm, closeForm, onSaved,
              importSrc, importPath, importing, importUrl, others, importSource, canImport, importDb, onImportDone, closeImport }
   },
-  components: { DockerTerminal },
+  components: { DockerTerminal, EnvForm },
   template: `
   <div class="page fade-in">
     <div class="page-header">
       <div><h2 class="page-title">{{ $t('instancesTitle') }}</h2><div class="page-sub">{{ $t('instancesSubtitle') }}</div></div>
-      <button class="btn btn-ghost" @click="load" :disabled="busy">
-        <span v-html="I.refresh" :class="busy?'spin':''"></span> {{ $t('refresh') }}
-      </button>
+      <div style="display:flex;gap:10px;">
+        <button v-for="e in missingEnvs" :key="e" type="button" class="btn btn-primary" :disabled="!!formEnv" @click="openForm(e, null)">
+          <span v-html="I.plus"></span> {{ $t('addEnvironment', { env: e }) }}
+        </button>
+        <button class="btn btn-ghost" @click="load" :disabled="busy">
+          <span v-html="I.refresh" :class="busy?'spin':''"></span> {{ $t('refresh') }}
+        </button>
+      </div>
     </div>
+
+    <EnvForm v-if="formEnv" :key="formEnv" :env="formEnv" :initial="formInitial" @saved="onSaved" @close="closeForm" />
 
     <div v-if="busy" style="text-align:center;padding:80px 0;color:var(--mu);">
       <span v-html="I.spin" class="spin" style="width:26px;height:26px;display:inline-block;"></span>
     </div>
 
     <template v-else>
-      <div v-if="!inst.length" class="card empty" style="border-style:dashed;">
+      <div v-if="!inst.length && !formEnv" class="card empty" style="border-style:dashed;">
         <div v-html="I.instances"></div>
         <h3>{{ $t('noInstancesConfigured') }}</h3>
         <p>{{ $t('configureDeploymentTargets') }}</p>
-        <div class="code-block">$ rkd instance init</div>
       </div>
 
       <div v-else style="display:grid;grid-template-columns:repeat(auto-fill,minmax(350px,1fr));gap:18px;">
@@ -1358,7 +1520,10 @@ const Instances = {
               <span v-html="I.instances" style="width:18px;height:18px;color:var(--lk);"></span>
               <span style="font-size:16px;font-weight:700;color:var(--tx);text-transform:capitalize;">{{ i.env }}</span>
             </div>
-            <span class="badge" :class="i.env==='prod'?'badge-red':'badge-blue'">{{ i.env==='prod'?$t('production'):$t('staging') }}</span>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="badge" :class="i.env==='prod'?'badge-red':'badge-blue'">{{ i.env==='prod'?$t('production'):$t('staging') }}</span>
+              <button type="button" class="btn btn-ghost btn-sm" :disabled="!!formEnv" @click="openForm(i.env, i)">{{ $t('edit') }}</button>
+            </div>
           </div>
 
           <div style="display:grid;gap:7px;margin-bottom:18px;font-size:12px;">
@@ -1379,17 +1544,20 @@ const Instances = {
                 <option v-for="d in dbs" :key="d" :value="d">{{ d }}</option>
               </select>
             </div>
-            <div v-if="dbsError" style="color:var(--mu);font-size:11px;margin-left:82px;">{{ dbsError }}</div>
+            <div v-if="dbsError" :title="dbsError" style="color:var(--mu);font-size:11px;margin-left:82px;">{{ $t('startProjectToListDbs') }}</div>
           </div>
 
           <div style="border-top:1px solid var(--ln);padding-top:14px;display:flex;align-items:center;gap:10px;">
-            <button @click="deploy(i)" class="btn btn-primary" :disabled="!!deploying || !!importing">
+            <button @click="deploy(i)" class="btn btn-primary" :disabled="!!deploying || !!importing || !!installing">
               <span v-html="deploying===i.env?I.spin:I.deploy" :class="deploying===i.env?'spin':''"></span>
               {{ deploying===i.env?$t('deployingEllipsis'):$t('deploy') }}
             </button>
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--mu);cursor:pointer;">
               <input type="checkbox" v-model="dry[i.env]" style="accent-color:var(--br);"> {{ $t('dryRun') }}
             </label>
+            <button v-if="i.type==='docker'" type="button" class="btn btn-ghost" style="margin-left:auto;" :disabled="!!deploying || !!importing || !!installing" @click="installTraefik(i)">
+              <span v-html="installing===i.env?I.spin:I.globe" :class="installing===i.env?'spin':''"></span> {{ $t('traefikInstall') }}
+            </button>
           </div>
 
           <div style="border-top:1px solid var(--ln);margin-top:14px;padding-top:14px;display:grid;gap:8px;">
@@ -1415,6 +1583,9 @@ const Instances = {
     <div v-if="importing" style="margin-top:14px;">
       <DockerTerminal :key="importUrl" :url="importUrl" :label="'rkd instance import-db --env '+importing" @done="onImportDone" @close="closeImport" />
     </div>
+    <div v-if="installing" style="margin-top:14px;">
+      <DockerTerminal :key="installUrl" :url="installUrl" :label="'rkd instance traefik --env '+installing" @done="onInstallDone" @close="closeInstall" />
+    </div>
   </div>`
 }
 
@@ -1428,11 +1599,20 @@ const Services = {
     const busy = ref(true)
     const mailBusy = ref(false)
     const traefikBusy = ref(false)
+    const dbs = ref([])
+    const mailDb = ref('')
+    const dbQuery = () => mailDb.value ? '?db=' + encodeURIComponent(mailDb.value) : ''
+
+    async function loadMail() {
+      try { mail.value = await api.get('/mail/status' + dbQuery()) } catch (e) { notify(t('loadFailed'), 'err') }
+    }
 
     async function load() {
       busy.value = true
       try {
-        const [m,t] = await Promise.all([api.get('/mail/status'), api.get('/traefik/status')])
+        try { dbs.value = (await api.get('/odoo/databases')).databases || [] } catch (e) { dbs.value = [] }
+        if (!dbs.value.includes(mailDb.value)) mailDb.value = ''
+        const [m,t] = await Promise.all([api.get('/mail/status' + dbQuery()), api.get('/traefik/status')])
         mail.value = m; traefik.value = t
       } catch(e) { notify(t('loadFailed'),'err') }
       finally { busy.value = false }
@@ -1441,7 +1621,7 @@ const Services = {
     async function toggleMail() {
       mailBusy.value = true
       try {
-        const r = await api.post(mail.value.enabled ? '/mail/off' : '/mail/on')
+        const r = await api.post((mail.value.enabled ? '/mail/off' : '/mail/on') + dbQuery())
         if (r.ok) { notify(mail.value.enabled ? t('mailpitDisabled') : t('mailpitEnabled')); await load() }
         else notify(r.error||t('failed'),'err')
       } catch(e) { notify(e.message,'err') }
@@ -1472,7 +1652,7 @@ const Services = {
     }
 
     onActivated(load)
-    return { mail, traefik, busy, mailBusy, traefikBusy, traefikForm, traefikOnBusy, load, toggleMail, traefikOff, traefikOn, I }
+    return { mail, traefik, busy, mailBusy, traefikBusy, traefikForm, traefikOnBusy, dbs, mailDb, loadMail, load, toggleMail, traefikOff, traefikOn, I }
   },
   template: `
   <div class="page fade-in">
@@ -1514,6 +1694,18 @@ const Services = {
           </div>
           <div style="display:flex;gap:10px;"><span style="color:var(--su);min-width:72px;">SMTP</span><span style="color:var(--tx);font-family:monospace;">{{ mail.enabled && mail.smtp_port ? ':' + mail.smtp_port : '—' }}</span></div>
           <div style="display:flex;gap:10px;"><span style="color:var(--su);min-width:72px;">{{ $t('webUiLabel') }}</span><span style="color:var(--tx);font-family:monospace;">{{ mail.enabled && mail.web_port ? ':' + mail.web_port : '—' }}</span></div>
+          <div v-if="dbs.length > 1" style="display:flex;gap:10px;align-items:center;">
+            <label for="mail-db" style="color:var(--su);min-width:72px;">{{ $t('mailDatabase') }}</label>
+            <select id="mail-db" v-model="mailDb" class="input" @change="loadMail">
+              <option value="">{{ $t('mailChooseDatabase') }}</option>
+              <option v-for="d in dbs" :key="d" :value="d">{{ d }}</option>
+            </select>
+          </div>
+          <div v-if="mail.mail_server" style="display:flex;gap:10px;align-items:center;"><span style="color:var(--su);min-width:72px;">{{ $t('mailServerLabel') }}</span>
+            <span class="badge" :class="mail.mail_server==='active'?'badge-green':'badge-gray'">{{ mail.mail_server==='active' ? $t('mailServerActive') : mail.mail_server==='archived' ? $t('mailServerArchived') : $t('mailServerMissing') }}</span></div>
+          <div v-else-if="mail.db_error" style="color:var(--mu);">{{ mail.db_error }}</div>
+          <div v-if="mail.outranking && mail.outranking.length" role="alert"><span class="badge badge-yellow" style="white-space:normal;text-transform:none;letter-spacing:0;font-size:12px;">{{ $t('mailOutranked', { names: mail.outranking.join(', ') }) }}</span></div>
+          <div v-else-if="mail.other_servers && mail.other_servers.length" style="color:var(--mu);">{{ $t('mailFromFilterNote') }}</div>
         </div>
 
         <div style="border-top:1px solid var(--ln);padding-top:12px;">
@@ -1545,6 +1737,17 @@ const Services = {
           </div>
           <div v-if="traefik.domain" style="display:flex;gap:10px;"><span style="color:var(--su);min-width:72px;">{{ $t('domain') }}</span><span style="color:var(--tx);font-family:monospace;">{{ traefik.domain }}</span></div>
           <div style="display:flex;gap:10px;align-items:center;"><span style="color:var(--su);min-width:72px;">{{ $t('override') }}</span><span class="badge" :class="traefik.override_exists?'badge-green':'badge-gray'">{{ traefik.override_exists?$t('present'):$t('notFound') }}</span></div>
+        </div>
+
+        <div v-if="traefik.enabled && traefik.mode==='local' && traefik.guide" style="margin-bottom:16px;font-size:12px;display:grid;gap:6px;">
+          <div style="color:var(--mu);">{{ $t('guideIntro', { domain: traefik.guide.domain }) }}</div>
+          <div style="color:var(--su);">{{ $t('guideStepLinux') }}</div>
+          <div class="code-block" style="margin-top:0;display:block;padding:8px 12px;font-size:12px;white-space:pre-wrap;word-break:break-all;">{{ traefik.guide.linux }}</div>
+          <template v-if="traefik.guide.wsl">
+            <div style="color:var(--su);">{{ $t('guideStepWindows', { path: traefik.guide.windows_hosts }) }}</div>
+            <div class="code-block" style="margin-top:0;display:block;padding:8px 12px;font-size:12px;white-space:pre-wrap;word-break:break-all;">{{ traefik.guide.windows }}</div>
+          </template>
+          <div style="color:var(--su);">{{ $t('guideVerify', { domain: traefik.guide.domain }) }}</div>
         </div>
 
         <div style="border-top:1px solid var(--ln);padding-top:12px;">
@@ -1598,6 +1801,19 @@ const Deploy = {
     const initForm   = ref({ target_name:'production', target_type:'vps', host:'', user:'ubuntu', ssh_port:22, ssh_key:'', deployment_type:'docker', force:false })
     const initBusy   = ref(false)
     const sshKeys    = ref([])
+    const available  = ref([])
+    const picking    = ref('')
+    const selected   = ref({})
+    const skipBackup = ref({})
+    const skipValidation = ref({})
+
+    async function togglePicker(target) {
+      picking.value = picking.value === target ? '' : target
+      if (!selected.value[target]) selected.value[target] = []
+      if (!picking.value || available.value.length) return
+      try { available.value = ((await api.get('/modules')).modules || []).filter(m => m.installable).map(m => m.name) }
+      catch (e) { notify(t('loadFailed'), 'err') }
+    }
 
     async function load() {
       busy.value = true
@@ -1609,12 +1825,16 @@ const Deploy = {
       finally { busy.value = false }
     }
     async function deployTarget(target) {
+      const names = selected.value[target] || []
       const ok = await ask({
-        title: t('deployConfirmTitle', { env: target }), message: t('deployTargetConfirm', { target: target }), confirm: t('deploy'),
+        title: t('deployConfirmTitle', { env: target }),
+        message: names.length ? t('deployModulesConfirm', { target: target, modules: names.join(', ') }) : t('deployTargetConfirm', { target: target }),
+        confirm: t('deploy'),
       })
       if (!ok) return
       output.value = ''
-      runUrl.value = '/ws/deploy/run?target=' + encodeURIComponent(target)
+      runUrl.value = '/ws/deploy/run?target=' + encodeURIComponent(target) + '&modules=' + encodeURIComponent(names.join(',')) +
+        '&skip_backup=' + !!skipBackup.value[target] + '&skip_validation=' + !!skipValidation.value[target]
       running.value = target
       window.addEventListener('beforeunload', warnBeforeUnload)
     }
@@ -1656,7 +1876,8 @@ const Deploy = {
     }
     onActivated(load)
     onUnmounted(() => window.removeEventListener('beforeunload', warnBeforeUnload))
-    return { targets, busy, depBusy, valBusy, validation, output, hasConfig, initForm, initBusy, sshKeys, load, deployTarget, checkTarget, running, runUrl, onRunDone, closeRun, validate, initDeploy, I }
+    return { targets, busy, depBusy, valBusy, validation, output, hasConfig, initForm, initBusy, sshKeys, load,
+             available, picking, selected, skipBackup, skipValidation, togglePicker, deployTarget, checkTarget, running, runUrl, onRunDone, closeRun, validate, initDeploy, I }
   },
   template: `
   <div class="page fade-in">
@@ -1753,6 +1974,22 @@ const Deploy = {
             <button @click="checkTarget(t.name)" class="btn btn-ghost btn-sm" :disabled="depBusy[t.name]">
               <span v-html="depBusy[t.name]?I.spin:I.play" :class="depBusy[t.name]?'spin':''"></span> {{ $t('dryRun') }}
             </button>
+            <button type="button" class="btn btn-ghost btn-sm" :aria-expanded="picking===t.name" @click="togglePicker(t.name)">
+              {{ $t('chooseModules') }}<template v-if="(selected[t.name]||[]).length"> ({{ selected[t.name].length }})</template>
+            </button>
+          </div>
+          <div v-if="picking===t.name" style="margin-top:12px;display:grid;gap:6px;font-size:13px;">
+            <div style="color:var(--mu);font-size:12px;">{{ $t('chooseModulesHint') }}</div>
+            <div v-if="!available.length" style="color:var(--su);">{{ $t('noModulesFound') }}</div>
+            <div style="display:grid;gap:4px;max-height:180px;overflow-y:auto;">
+              <label v-for="m in available" :key="m" style="display:flex;align-items:center;gap:7px;color:var(--tx);">
+                <input type="checkbox" :value="m" v-model="selected[t.name]" style="accent-color:var(--br);"> <span style="font-family:monospace;">{{ m }}</span>
+              </label>
+            </div>
+          </div>
+          <div style="margin-top:12px;display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:var(--mu);">
+            <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" v-model="skipBackup[t.name]" style="accent-color:var(--br);"> {{ $t('skipBackup') }}</label>
+            <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" v-model="skipValidation[t.name]" style="accent-color:var(--br);"> {{ $t('skipValidation') }}</label>
           </div>
         </div>
       </div>
@@ -1765,6 +2002,71 @@ const Deploy = {
         <div class="log-term" style="height:auto;min-height:60px;max-height:260px;overflow-y:auto;white-space:pre-wrap;">{{ output }}</div>
       </div>
     </template>
+  </div>`
+}
+
+const HistoryTab = {
+  setup() {
+    const entries = ref([])
+    const limit = ref(20)
+    const target = ref('')
+    const busy = ref(true)
+    const targets = computed(() => [...new Set(entries.value.map(e => e.target).filter(Boolean))].sort())
+    const shown = computed(() => target.value ? entries.value.filter(e => e.target === target.value) : entries.value)
+    const fmt = v => v ? new Date(v).toLocaleString(lang.value) : ''
+    const outcomeClass = o => o === 'success' ? 'badge-green' : o === 'failed' ? 'badge-red' : o === 'partial' ? 'badge-yellow' : 'badge-gray'
+    async function load() {
+      busy.value = true
+      try { entries.value = (await api.get('/deploy/history?limit=' + limit.value)).entries || [] }
+      catch (e) { notify(t('loadFailed'), 'err') }
+      finally { busy.value = false }
+    }
+    watch(limit, load)
+    onActivated(load)
+    return { limit, target, busy, targets, shown, fmt, outcomeClass, load, I }
+  },
+  template: `
+  <div class="page fade-in">
+    <div class="page-header">
+      <div><h2 class="page-title">{{ $t('tabHistory') }}</h2><div class="page-sub">{{ $t('historySubtitle') }}</div></div>
+      <div style="display:flex;gap:10px;align-items:center;">
+        <select class="input" style="width:auto;" v-model="target" :aria-label="$t('deployTarget')">
+          <option value="">{{ $t('historyAllTargets') }}</option>
+          <option v-for="x in targets" :key="x" :value="x">{{ x }}</option>
+        </select>
+        <select class="input" style="width:auto;" v-model.number="limit" :aria-label="$t('historyShow')">
+          <option :value="20">{{ $t('historyLast', { count: 20 }) }}</option>
+          <option :value="50">{{ $t('historyLast', { count: 50 }) }}</option>
+          <option :value="0">{{ $t('historyAll') }}</option>
+        </select>
+        <button type="button" class="btn btn-ghost" @click="load" :disabled="busy">
+          <span v-html="I.refresh" :class="busy?'spin':''"></span> {{ $t('refresh') }}
+        </button>
+      </div>
+    </div>
+    <div v-if="!busy && !shown.length" class="card empty" style="border-style:dashed;">
+      <div v-html="I.logs"></div>
+      <h3>{{ $t('historyEmpty') }}</h3>
+    </div>
+    <div v-else-if="shown.length" class="card" style="overflow-x:auto;">
+      <table class="table">
+        <thead><tr>
+          <th>{{ $t('deployWhen') }}</th><th>{{ $t('deployScope') }}</th><th>{{ $t('deployTarget') }}</th><th>{{ $t('status') }}</th>
+          <th>{{ $t('historyModules') }}</th><th>{{ $t('deployCommit') }}</th><th>{{ $t('historyMessage') }}</th>
+        </tr></thead>
+        <tbody>
+          <tr v-for="(e, n) in shown" :key="n">
+            <td style="font-size:12px;color:var(--mu);white-space:nowrap;">{{ fmt(e.started_at) }}</td>
+            <td>{{ e.kind }}</td>
+            <td style="font-weight:600;">{{ e.target }}</td>
+            <td><span class="badge" :class="outcomeClass(e.outcome)">{{ e.outcome }}</span></td>
+            <td>{{ (e.modules || []).length }}</td>
+            <td style="font-family:monospace;font-size:12px;color:var(--mu);">{{ (e.commit||'').slice(0,8) }}</td>
+            <td style="font-size:12px;color:var(--mu);">{{ e.message }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
   </div>`
 }
 
@@ -1916,6 +2218,8 @@ const OpenZip = {
     const info = ref(null)
     const useSsh = ref(false)
     const sshKey = ref('')
+    const noRestore = ref(false)
+    const rebuild = ref(false)
     const error = ref('')
 
     const stem = computed(() => (zipPath.value.split('/').pop() || '').replace(/\.zip$/i, ''))
@@ -1942,7 +2246,10 @@ const OpenZip = {
       if (!ok) return
       busy.value = true; error.value = ''
       try {
-        const r = await api.post('/pack/unpack', { use_ssh: useSsh.value, ssh_key: useSsh.value && sshKey.value ? sshKey.value : null }, dest.value)
+        const r = await api.post('/pack/unpack', {
+          use_ssh: useSsh.value, ssh_key: useSsh.value && sshKey.value ? sshKey.value : null,
+          restore: !noRestore.value, build: rebuild.value,
+        }, dest.value)
         if (!r.ok) { error.value = [r.stdout, r.stderr].filter(Boolean).join('\n') || t('unpackFailed'); return }
         notify(t('unpackCompleted'))
         addScanDir(baseDir.value)
@@ -1952,7 +2259,7 @@ const OpenZip = {
       finally { busy.value = false }
     }
     function onKey(e) { if (e.key === 'Escape' && !picking.value) { e.preventDefault(); emit('close') } }
-    return { zipPath, baseDir, name, picking, busy, info, useSsh, sshKey, error, stem, extract, restore, onKey, I }
+    return { zipPath, baseDir, name, picking, busy, info, useSsh, sshKey, noRestore, rebuild, error, stem, extract, restore, onKey, I }
   },
   template: `
   <div class="dialog-backdrop" @keydown="onKey">
@@ -2004,6 +2311,10 @@ const OpenZip = {
             <option value="">{{ $t('selectAKeyOption') }}</option>
             <option v-for="k in info.ssh_keys" :key="k" :value="k">{{ k }}</option>
           </select>
+        </div>
+        <div style="margin-top:12px;display:grid;gap:6px;font-size:13px;color:var(--tx);">
+          <label style="display:flex;align-items:center;gap:8px;"><input type="checkbox" v-model="noRestore" style="accent-color:var(--br);"> {{ $t('unpackNoRestore') }}</label>
+          <label style="display:flex;align-items:center;gap:8px;"><input type="checkbox" v-model="rebuild" style="accent-color:var(--br);"> {{ $t('unpackRebuild') }}</label>
         </div>
         <div v-if="error" role="alert" style="color:var(--er);font-size:12px;margin-top:12px;white-space:pre-wrap;">{{ error }}</div>
         <div class="dialog-actions">
@@ -2428,8 +2739,39 @@ const Home = {
 /* ══════════════════════════════════════════════════════════════════════════
    HELP & QUICK GUIDE
 ══════════════════════════════════════════════════════════════════════════ */
+let helpCommands = null
+
 const Help = {
-  setup() { return { I } },
+  setup() {
+    const commands = ref(helpCommands || [])
+    const search = ref('')
+    const failed = ref(false)
+    const guide = computed(() => [
+      { id: 'home', title: t('guideHomeTitle'), desc: t('guideHomeDesc'), chips: ['rkd up -d', 'rkd stop'] },
+      { id: 'new', title: t('guideNewTitle'), desc: t('guideNewDesc'), chips: ['rkd scaffold', 'rkd init'] },
+      { id: 'zip', title: t('guideZipTitle'), desc: t('guideZipDesc'), chips: ['rkd unpack'] },
+      { id: 'summary', title: t('guideSummaryTitle'), desc: t('guideSummaryDesc'), chips: ['rkd status', 'rkd info'] },
+      { id: 'containers', title: t('guideContainersTitle'), desc: t('guideContainersDesc'), chips: ['rkd up -d', 'rkd restart', 'rkd down', 'rkd logs'] },
+      { id: 'modules', title: t('guideModulesTitle'), desc: t('guideModulesDesc'), chips: ['rkd gitman init', 'rkd deploy list-modules'] },
+      { id: 'services', title: t('guideServicesTitle'), desc: t('guideServicesDesc'), chips: ['rkd mail on', 'rkd mail status', 'rkd traefik on', 'rkd traefik guide'] },
+      { id: 'instances', title: t('guideInstancesTitle'), desc: t('guideInstancesDesc'), chips: ['rkd instance init', 'rkd instance deploy --env ENV', 'rkd instance import-db --env ENV --from-env ENV', 'rkd instance traefik --env ENV'] },
+      { id: 'deploy', title: t('guideDeployTitle'), desc: t('guideDeployDesc'), chips: ['rkd deploy init', 'rkd deploy run -t TARGET', 'rkd deploy validate'] },
+      { id: 'history', title: t('guideHistoryTitle'), desc: t('guideHistoryDesc'), chips: ['rkd deploy history'] },
+      { id: 'share', title: t('guideShareTitle'), desc: t('guideShareDesc'), chips: ['rkd pack'] },
+      { id: 'settings', title: t('guideSettingsTitle'), desc: t('guideSettingsDesc'), chips: ['rkd info', 'rkd ci init', 'rkd ci prepare'] }
+    ])
+    const shown = computed(() => {
+      const q = search.value.trim().toLowerCase()
+      if (!q) return commands.value
+      return commands.value.filter(c => [c.name, ...c.aliases, c.help].some(v => v.toLowerCase().includes(q)))
+    })
+    onMounted(async () => {
+      if (helpCommands) return
+      try { helpCommands = (await api.get('/help/commands')).commands || []; commands.value = helpCommands }
+      catch (e) { failed.value = true }
+    })
+    return { commands, search, failed, guide, shown, I }
+  },
   template: `
   <div class="page fade-in">
     <div class="page-header" style="margin-bottom:24px;">
@@ -2442,70 +2784,48 @@ const Help = {
       </a>
     </div>
 
-    <!-- ── Quick Start ───────────────────────────────────────────────────── -->
-    <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--su);margin-bottom:12px;">{{ $t('quickStart') }}</div>
+    <h2 class="section-title">{{ $t('helpGuideTitle') }}</h2>
     <div class="card-flat" style="margin-bottom:28px;">
-      <div style="padding:20px 24px;">
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:0;">
-          <div v-for="(step,i) in [
-            {n:1, title:$t('qsNavigateTitle'), desc:$t('qsNavigateDesc'), cli:'cd my-project'},
-            {n:2, title:$t('qsScaffoldTitle'), desc:$t('qsScaffoldDesc'), cli:'rkd scaffold'},
-            {n:3, title:$t('qsInitializeTitle'), desc:$t('qsInitializeDesc'), cli:'rkd init'},
-            {n:4, title:$t('qsStartTitle'), desc:$t('qsStartDesc'), cli:'rkd up -d'},
-            {n:5, title:$t('qsDevelopTitle'), desc:$t('qsDevelopDesc'), cli:'http://localhost:8069'},
-            {n:6, title:$t('qsDeployTitle'), desc:$t('qsDeployDesc'), cli:'rkd deploy run -t prod'},
-          ]" :key="i"
-          style="display:flex;gap:14px;padding:14px 16px;border-right:1px solid var(--ln);border-bottom:1px solid var(--ln);">
-            <div style="width:26px;height:26px;border-radius:50%;background:rgba(var(--br-rgb),0.25);border:1px solid rgba(var(--br-rgb),0.4);display:flex;align-items:center;justify-content:center;flex-shrink:0;font-size:11px;font-weight:700;color:var(--lk);">{{ step.n }}</div>
-            <div>
-              <div style="font-size:13px;font-weight:600;color:var(--tx);margin-bottom:3px;">{{ step.title }}</div>
-              <div style="font-size:12px;color:var(--mu);margin-bottom:7px;line-height:1.5;">{{ step.desc }}</div>
-              <code style="font-size:11px;background:var(--term-b);border:1px solid var(--term-ln);border-radius:5px;padding:3px 8px;color:var(--term-t);font-family:monospace;">{{ step.cli }}</code>
-            </div>
+      <div v-for="g in guide" :key="g.id" style="display:grid;grid-template-columns:minmax(120px,170px) 1fr;gap:16px;padding:14px 20px;border-bottom:1px solid var(--ln);">
+        <div style="font-size:13px;font-weight:600;color:var(--tx);">{{ g.title }}</div>
+        <div>
+          <div style="font-size:12px;color:var(--mu);line-height:1.5;margin-bottom:7px;">{{ g.desc }}</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            <code v-for="c in g.chips" :key="c" style="font-size:11px;background:var(--term-b);border:1px solid var(--term-ln);border-radius:5px;padding:3px 8px;color:var(--term-t);font-family:monospace;">{{ c }}</code>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- ── CLI Quick Reference ────────────────────────────────────────────── -->
-    <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--su);margin-bottom:12px;">{{ $t('cliQuickReference') }}</div>
-    <div class="card-flat" style="margin-bottom:8px;">
+    <h2 class="section-title">{{ $t('helpReferenceTitle') }}</h2>
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+      <input v-model="search" type="search" class="input" style="max-width:340px;" :aria-label="$t('commandSearch')" :placeholder="$t('commandSearch')">
+      <span v-if="commands.length" style="font-size:12px;color:var(--mu);" aria-live="polite">{{ $t('commandsShown', { shown: shown.length, total: commands.length }) }}</span>
+      <span style="font-size:12px;color:var(--su);">{{ $t('commandReferenceNote') }}</span>
+    </div>
+    <div v-if="failed" role="alert" style="color:var(--er);font-size:13px;margin-bottom:12px;">{{ $t('commandsLoadFailed') }}</div>
+    <div v-else-if="commands.length && !shown.length" style="color:var(--su);font-size:13px;margin-bottom:12px;">{{ $t('commandsNone') }}</div>
+    <div v-if="shown.length" class="card-flat" style="margin-bottom:8px;overflow-x:auto;">
       <table class="table">
         <thead>
-          <tr>
-            <th style="width:38%;">{{ $t('command') }}</th>
-            <th>{{ $t('description') }}</th>
-          </tr>
+          <tr><th style="width:34%;">{{ $t('command') }}</th><th>{{ $t('description') }}</th></tr>
         </thead>
         <tbody>
-          <tr v-for="([cmd,desc],i) in [
-            ['rkd scaffold',                    $t('cliScaffold')],
-            ['rkd init',                        $t('cliInit')],
-            ['rkd info',                        $t('cliInfo')],
-            ['rkd up -d',                       $t('cliUp')],
-            ['rkd down [-v]',                   $t('cliDown')],
-            ['rkd restart',                     $t('cliRestart')],
-            ['rkd build --rebuild',             $t('cliBuild')],
-            ['rkd status',                      $t('cliStatus')],
-            ['rkd stop',                        $t('cliStop')],
-            ['rkd logs [service] -f',           $t('cliLogs')],
-            ['rkd mail on / off / status',      $t('cliMail')],
-            ['rkd mail open',                   $t('cliMailOpen')],
-            ['rkd traefik on / off / status',   $t('cliTraefik')],
-            ['rkd traefik guide',               $t('cliTraefikGuide')],
-            ['rkd deploy init',                 $t('cliDeployInit')],
-            ['rkd deploy list-modules',         $t('cliDeployListModules')],
-            ['rkd deploy run -t TARGET',        $t('cliDeployRun')],
-            ['rkd deploy validate',             $t('cliDeployValidate')],
-            ['rkd instance init',               $t('cliInstanceInit')],
-            ['rkd instance deploy --env STAGE', $t('cliInstanceDeploy')],
-            ['rkd instance status',             $t('cliInstanceStatus')],
-            ['rkd pack',                        $t('cliPack')],
-            ['rkd unpack',                      $t('cliUnpack')],
-            ['rkd del -i',                      $t('cliDelIdentifier')],
-          ]" :key="i">
-            <td style="font-family:monospace;font-size:12px;color:var(--lk);white-space:nowrap;">{{ cmd }}</td>
-            <td style="font-size:12px;color:var(--mu);">{{ desc }}</td>
+          <tr v-for="c in shown" :key="c.name">
+            <td style="vertical-align:top;">
+              <div style="font-family:monospace;font-size:12px;color:var(--lk);white-space:nowrap;">{{ ['rkd', c.name, ...c.arguments].join(' ') }}</div>
+              <div v-if="c.aliases.length" style="font-size:11px;color:var(--su);margin-top:3px;">{{ $t('commandAliases', { aliases: c.aliases.join(', ') }) }}</div>
+            </td>
+            <td style="font-size:12px;color:var(--mu);">
+              <div>{{ c.help }}</div>
+              <details v-if="c.options.length" style="margin-top:6px;">
+                <summary style="cursor:pointer;color:var(--lk);">{{ $t('commandOptions', { count: c.options.length }) }}</summary>
+                <div v-for="o in c.options" :key="o.opts.join()" style="display:flex;gap:10px;padding:3px 0;">
+                  <code style="font-family:monospace;white-space:nowrap;color:var(--tx);">{{ o.opts.join(', ') }}</code>
+                  <span>{{ o.help }}</span>
+                </div>
+              </details>
+            </td>
           </tr>
         </tbody>
       </table>
@@ -2576,8 +2896,27 @@ const AppDialog = {
 const SettingsTab = {
   setup() {
     const info = ref(null)
+    const ci = ref({ workflow_exists: false, modules: [], warning: '', error: '' })
+    const ciLoaded = ref(false)
+    const ciForm = ref({ install_trigger: 'pull_request', force: false })
+    const ciBusy = ref('')
+    const ciOutput = ref('')
+    const triggers = ['pull_request', 'push', 'manual', 'never']
     async function load() {
       try { info.value = await api.get('/project') } catch (e) { notify(t('loadFailed'), 'err') }
+      loadCi()
+    }
+    async function loadCi() {
+      try { ci.value = await api.get('/ci'); ciLoaded.value = true } catch (e) { notify(t('loadFailed'), 'err') }
+    }
+    async function runCi(action) {
+      ciBusy.value = action; ciOutput.value = ''
+      try {
+        const r = action === 'init' ? await api.post('/ci/init', ciForm.value) : await api.post('/ci/prepare')
+        ciOutput.value = r.output || r.error || ''
+        notify(r.ok ? (action === 'init' ? t('ciWorkflowDone') : t('ciPrepareDone')) : (r.error || t('failed')), r.ok ? 'ok' : 'err')
+      } catch (e) { notify(e.message, 'err') }
+      finally { ciBusy.value = ''; loadCi() }
     }
     const rows = computed(() => {
       const p = info.value || {}
@@ -2588,7 +2927,7 @@ const SettingsTab = {
       ]
     })
     onActivated(load)
-    return { info, rows }
+    return { info, rows, ci, ciLoaded, ciForm, ciBusy, ciOutput, triggers, runCi, I }
   },
   template: `
   <div class="page fade-in">
@@ -2599,6 +2938,38 @@ const SettingsTab = {
         <span style="color:var(--tx);font-family:monospace;">{{ r[1] || '—' }}</span>
       </div>
     </div>
+    <div class="card" style="margin-top:20px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+        <h2 class="section-title" style="margin:0;">{{ $t('ciTitle') }}</h2>
+        <span v-if="ciLoaded" class="badge" :class="ci.workflow_exists ? 'badge-green' : 'badge-gray'">{{ ci.workflow_exists ? $t('ciWorkflowPresent') : $t('ciWorkflowMissing') }}</span>
+      </div>
+      <p style="font-size:12px;color:var(--mu);margin-bottom:14px;">{{ $t('ciDesc') }}</p>
+      <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;margin-bottom:14px;">
+        <div>
+          <label class="form-label" for="ci-trigger">{{ $t('ciInstallTrigger') }}</label>
+          <select id="ci-trigger" v-model="ciForm.install_trigger" class="input" style="width:auto;">
+            <option v-for="x in triggers" :key="x" :value="x">{{ x }}</option>
+          </select>
+        </div>
+        <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--mu);padding-bottom:9px;">
+          <input type="checkbox" v-model="ciForm.force" style="accent-color:var(--br);"> {{ $t('ciForce') }}
+        </label>
+        <button type="button" class="btn btn-primary" :disabled="!!ciBusy" @click="runCi('init')">
+          <span v-html="ciBusy==='init'?I.spin:I.play" :class="ciBusy==='init'?'spin':''"></span> {{ $t('ciGenerate') }}
+        </button>
+        <button type="button" class="btn btn-ghost" :disabled="!!ciBusy" @click="runCi('prepare')">
+          <span v-html="ciBusy==='prepare'?I.spin:I.build" :class="ciBusy==='prepare'?'spin':''"></span> {{ $t('ciPrepare') }}
+        </button>
+      </div>
+      <div v-if="ciOutput" class="log-term" style="height:auto;min-height:40px;max-height:200px;white-space:pre-wrap;margin-bottom:14px;">{{ ciOutput }}</div>
+      <div style="font-size:12px;color:var(--mu);">
+        <div style="margin-bottom:6px;">{{ $t('ciModules') }}</div>
+        <div v-if="ci.modules.length" style="display:flex;flex-wrap:wrap;gap:6px;"><span v-for="m in ci.modules" :key="m" class="badge badge-gray" style="text-transform:none;">{{ m }}</span></div>
+        <div v-else-if="ci.error">{{ ci.error }}</div>
+        <div v-else>{{ $t('ciNoModules') }}</div>
+        <div v-if="ci.warning" class="badge badge-yellow" style="margin-top:8px;white-space:pre-wrap;text-transform:none;">{{ $t('ciModulesWarning') }}: {{ ci.warning }}</div>
+      </div>
+    </div>
   </div>`
 }
 
@@ -2607,16 +2978,16 @@ const SettingsTab = {
 ══════════════════════════════════════════════════════════════════════════ */
 const TAB_COMPONENTS = {
   summary: 'SummaryTab', containers: 'Containers', modules: 'Modules', services: 'Services',
-  instances: 'Instances', deploy: 'Deploy', share: 'Share', settings: 'SettingsTab',
+  instances: 'Instances', deploy: 'Deploy', history: 'HistoryTab', share: 'Share', settings: 'SettingsTab',
 }
 
 const ProjectView = {
-  components: { ProjectHeader, SummaryTab, Containers, Modules, Services, Instances, Deploy, Share, SettingsTab },
+  components: { ProjectHeader, SummaryTab, Containers, Modules, Services, Instances, Deploy, HistoryTab, Share, SettingsTab },
   setup() {
     const state = ref('loading')
     const tabLabels = computed(() => ({
       summary: t('tabSummary'), containers: t('tabContainers'), modules: t('tabModules'), services: t('tabServices'),
-      instances: t('tabInstances'), deploy: t('tabDeploy'), share: t('tabShare'), settings: t('tabSettings'),
+      instances: t('tabInstances'), deploy: t('tabDeploy'), history: t('tabHistory'), share: t('tabShare'), settings: t('tabSettings'),
     }))
 
     async function open() {

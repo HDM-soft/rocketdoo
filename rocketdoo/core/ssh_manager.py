@@ -2,6 +2,7 @@
 """SSH helpers shared by the Docker build context and the remote deployers."""
 
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -90,9 +91,8 @@ def env_ref_name(value: str) -> str | None:
     deploy.yaml and instance.yaml both let a password be written as
     `${VPS_PASSWORD}` instead of in plain text.
     """
-    if isinstance(value, str) and value.startswith("${") and value.endswith("}"):
-        return value[2:-1]
-    return None
+    match = isinstance(value, str) and re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", value)
+    return match.group(1) if match else None
 
 
 def resolve_env_ref(value: str) -> str:
