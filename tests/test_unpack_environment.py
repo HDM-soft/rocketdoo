@@ -1879,3 +1879,79 @@ def test_launching_the_environment_has_no_timeout(monkeypatch, project_dir):
 
     assert core_unpack._launch_environment(project_dir, True, lambda *_a: None) is True
     assert "timeout" in seen[0] and seen[0]["timeout"] is None
+
+
+def _zip(path, members, symlink=None):
+    import stat
+    import zipfile
+
+    with zipfile.ZipFile(path, "w") as zf:
+        for name, content in members.items():
+            zf.writestr(name, content)
+        if symlink:
+            info = zipfile.ZipInfo(symlink)
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(info, "/etc/passwd")
+    return path
+
+
+SHARED = {"rkd-shared.json": '{"rkd_shared": true}', "docker-compose.yaml": "services: {}\n"}
+
+
+class TestExtract:
+    def test_a_shared_zip_is_extracted_into_a_new_directory(self, tmp_path):
+        from rocketdoo.core import unpack
+
+        zip_path = _zip(tmp_path / "env.zip", SHARED)
+        dest = unpack.extract(zip_path, tmp_path / "out")
+        assert (dest / "rkd-shared.json").is_file()
+
+    @pytest.mark.parametrize("name", ["/etc/x", "../x", "a/../../x", "a\\b", "C:\\x"])
+    def test_an_unsafe_member_rejects_the_archive_and_creates_nothing(self, tmp_path, name):
+        from rocketdoo.core import unpack
+
+        zip_path = _zip(tmp_path / "env.zip", {**SHARED, name: "x"})
+        with pytest.raises(unpack.UnpackError):
+            unpack.extract(zip_path, tmp_path / "out")
+        assert not (tmp_path / "out").exists()
+
+    def test_an_archive_over_the_size_limit_is_refused_and_creates_nothing(self, tmp_path, monkeypatch):
+        from rocketdoo.core import unpack
+
+        monkeypatch.setattr(unpack, "MAX_EXTRACT_BYTES", 10)
+        zip_path = _zip(tmp_path / "env.zip", {**SHARED, "big.bin": "x" * 100})
+        with pytest.raises(unpack.UnpackError, match="too large"):
+            unpack.extract(zip_path, tmp_path / "out")
+        assert not (tmp_path / "out").exists()
+
+    def test_a_symlink_member_rejects_the_archive(self, tmp_path):
+        from rocketdoo.core import unpack
+
+        zip_path = _zip(tmp_path / "env.zip", SHARED, symlink="link")
+        with pytest.raises(unpack.UnpackError, match="symbolic link"):
+            unpack.extract(zip_path, tmp_path / "out")
+        assert not (tmp_path / "out").exists()
+
+    def test_a_zip_without_the_manifest_is_refused(self, tmp_path):
+        from rocketdoo.core import unpack
+
+        zip_path = _zip(tmp_path / "env.zip", {"a.txt": "x"})
+        with pytest.raises(unpack.UnpackError, match="rkd-shared.json"):
+            unpack.extract(zip_path, tmp_path / "out")
+        assert not (tmp_path / "out").exists()
+
+    def test_a_file_that_is_not_a_zip_is_refused(self, tmp_path):
+        from rocketdoo.core import unpack
+
+        bogus = tmp_path / "env.zip"
+        bogus.write_text("nope")
+        with pytest.raises(unpack.UnpackError):
+            unpack.extract(bogus, tmp_path / "out")
+        assert not (tmp_path / "out").exists()
+
+    def test_an_existing_destination_is_refused(self, tmp_path):
+        from rocketdoo.core import unpack
+
+        (tmp_path / "out").mkdir()
+        with pytest.raises(unpack.UnpackError, match="already exists"):
+            unpack.extract(_zip(tmp_path / "env.zip", SHARED), tmp_path / "out")

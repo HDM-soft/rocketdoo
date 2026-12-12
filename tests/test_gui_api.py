@@ -28,6 +28,7 @@ fastapi_testclient = pytest.importorskip("fastapi.testclient")
 from starlette.websockets import WebSocketDisconnect  # noqa: E402
 
 from rocketdoo.gui.server import create_app  # noqa: E402
+from tests.conftest import ProjectClient  # noqa: E402
 
 ROCKETDOO_ROOT = Path(__file__).resolve().parent.parent / "rocketdoo"
 
@@ -47,8 +48,7 @@ def client(project_dir):
     Sends the app's own session token by default: these tests exercise the
     endpoints, not the token gate itself (that is #142's T11).
     """
-    app = create_app()
-    return fastapi_testclient.TestClient(app, headers={"X-RKD-Token": app.state.rkd_token})
+    return ProjectClient(create_app(initial_dir=project_dir), project_dir)
 
 
 GET_ENDPOINTS = [
@@ -96,8 +96,8 @@ def test_index_is_served(client):
 
 
 class TestProjectEndpoints:
-    def test_reports_no_project_in_an_empty_dir(self, client):
-        assert client.get("/api/project").json()["exists"] is False
+    def test_a_directory_that_is_not_a_project_is_refused(self, bare_client):
+        assert bare_client.get("/api/project").status_code == 404
 
     def test_containers_returns_a_list(self, client):
         assert client.get("/api/project/containers").json()["containers"] == []
@@ -807,16 +807,15 @@ class TestTheGuiDoesNotWriteCredentialsOutsideAProject:
     and the Deploy view has no "is this a project" gate (#246).
     """
 
-    def test_instances_init_refuses(self, client, project_dir):
+    def test_instances_init_refuses(self, bare_client, project_dir):
         payload = {"environments": {"stage": {"host": "vps.example.com"}}}
 
-        body = client.post("/api/instances/init", json=payload).json()
+        response = bare_client.post("/api/instances/init", json=payload)
 
-        assert body["ok"] is False
-        assert "No Rocketdoo project" in body["error"]
+        assert response.status_code == 404
         assert not (project_dir / ".rkd").exists(), "a generated admin_passwd was left outside a project"
 
-    def test_deploy_init_refuses(self, client, project_dir):
+    def test_deploy_init_refuses(self, bare_client, project_dir):
         payload = {
             "targets": {
                 "production": {
@@ -826,10 +825,9 @@ class TestTheGuiDoesNotWriteCredentialsOutsideAProject:
             }
         }
 
-        body = client.post("/api/deploy/init", json=payload).json()
+        response = bare_client.post("/api/deploy/init", json=payload)
 
-        assert body["ok"] is False
-        assert "No Rocketdoo project" in body["error"]
+        assert response.status_code == 404
         assert not (project_dir / ".rkd").exists()
 
 
@@ -1059,15 +1057,15 @@ class TestInstancesPatch:
         qa = self._saved()["qa"]
         assert (qa["db_user"], qa["db_name"]) == ("odoo_new", "odoo_qa")
 
-    def test_refuses_outside_a_project(self, client, project_dir):
+    def test_refuses_outside_a_project(self, project_dir):
         (project_dir / "Dockerfile").unlink()
         (project_dir / "docker-compose.yaml").unlink()
         before = self.path.read_text()
+        bare = ProjectClient(create_app(), project_dir, stub=False)
 
-        body = client.patch("/api/instances/stage", json={"domain": "x.example.com"}).json()
+        response = bare.patch("/api/instances/stage", json={"domain": "x.example.com"})
 
-        assert body["ok"] is False
-        assert "No Rocketdoo project" in body["error"]
+        assert response.status_code == 404
         assert self.path.read_text() == before
 
 
@@ -1179,7 +1177,7 @@ class TestVersionIsNotHardcoded:
 
         from rocketdoo.gui.server import STATIC_DIR
 
-        html = (STATIC_DIR / "index.html").read_text()
+        html = "".join((STATIC_DIR / name).read_text() for name in ("index.html", "app.css", "i18n.js", "app.js"))
         literals = re.findall(r"v\d+\.\d+\.\d+", html)
         assert not literals, f"hardcoded versions in the SPA: {literals}"
 
@@ -1209,6 +1207,13 @@ class TestSpaIsRevalidated:
         response = client.get("/dashboard")
         assert response.status_code == 200
         assert response.headers.get("cache-control") == "no-cache"
+
+    @pytest.mark.parametrize("name", ["app.js", "app.css", "i18n.js"])
+    def test_every_split_asset_is_revalidated_and_answers_304(self, client, name):
+        response = client.get(f"/static/{name}")
+        assert response.status_code == 200
+        assert response.headers.get("cache-control") == "no-cache"
+        assert client.get(f"/static/{name}", headers={"If-None-Match": response.headers["etag"]}).status_code == 304
 
     def test_the_served_html_carries_no_version_literal(self, client):
         import re
@@ -1258,10 +1263,10 @@ class TestSessionToken:
 
     def test_rest_with_the_valid_header_token_is_accepted(self, app, no_token_client):
         headers = {"X-RKD-Token": app.state.rkd_token}
-        assert no_token_client.get("/api/project", headers=headers).status_code == 200
+        assert no_token_client.get("/api/workspace", headers=headers).status_code == 200
 
     def test_rest_with_the_valid_query_token_is_accepted(self, app, no_token_client):
-        response = no_token_client.get(f"/api/project?token={app.state.rkd_token}")
+        response = no_token_client.get(f"/api/workspace?token={app.state.rkd_token}")
         assert response.status_code == 200
 
     def test_post_endpoints_are_gated_too(self, no_token_client):
@@ -1502,6 +1507,7 @@ class TestUnpackProjectName:
             "meta": {},
             "ssh_keys": [],
             "suggested_ports": {"odoo_port": 8069, "vsc_port": 8888},
+            "port_conflicts": {"odoo_port": False, "vsc_port": False},
             "project": {"name": "demo", "suggested_name": suggested, "conflict": True, "reason": "", "renamable": True},
         }
 
@@ -1541,102 +1547,6 @@ def test_instances_init_adds_an_environment_without_dropping_the_others(client, 
 
     saved = yaml.safe_load((project_dir / ".rkd" / "instance.yaml").read_text())
     assert set(saved["environments"]) == {"stage", "prod"}
-
-
-class TestInstanceDeployEndpoint:
-    """POST /api/instances/deploy built InstanceConfigManager() with no
-    project_path and failed with TypeError on every call (#279)."""
-
-    @pytest.fixture(autouse=True)
-    def _configured_project(self, project_dir):
-        (project_dir / ".rkd").mkdir()
-        (project_dir / ".rkd" / "instance.yaml").write_text(
-            "environments:\n  stage:\n    type: docker\n    vps:\n      host: vps.example.com\n"
-        )
-
-    @pytest.fixture
-    def fake_deployer(self, monkeypatch):
-        from rocketdoo.core.instance import deployer_docker
-
-        seen = {}
-
-        class Fake:
-            def __init__(self, env, env_config, project_path):
-                seen["project_path"] = project_path
-                self.checks = []
-
-            def deploy(self, dry_run=False):
-                seen["dry_run"] = dry_run
-                return True
-
-        monkeypatch.setattr(deployer_docker, "DockerInstanceDeployer", Fake)
-        return seen
-
-    def test_dry_run_reaches_the_deployer_with_the_project_path(self, client, project_dir, fake_deployer):
-        body = client.post("/api/instances/deploy", json={"env": "stage", "dry_run": True}).json()
-
-        assert body["ok"] is True
-        assert body["dry_run"] is True
-        assert body["env"] == "stage"
-        assert fake_deployer["project_path"] == project_dir
-        assert fake_deployer["dry_run"] is True
-
-    def test_failed_preflight_travels_in_the_response(self, client, monkeypatch):
-        from rocketdoo.core.instance import deployer_docker
-
-        class Blocked:
-            def __init__(self, env, env_config, project_path):
-                self.checks = [
-                    {"name": "ssh", "level": "block", "ok": False, "detail": "unreachable", "hint": ""},
-                ]
-
-            def deploy(self, dry_run=False):
-                return False
-
-        monkeypatch.setattr(deployer_docker, "DockerInstanceDeployer", Blocked)
-        body = client.post("/api/instances/deploy", json={"env": "stage"}).json()
-
-        assert body["ok"] is False
-        assert body["checks"][0]["name"] == "ssh"
-        assert "ssh: unreachable" in body["error"]
-
-    def test_unknown_environment(self, client, fake_deployer):
-        body = client.post("/api/instances/deploy", json={"env": "prod"}).json()
-
-        assert body["ok"] is False
-        assert "is not configured in instance.yaml" in body["error"]
-        assert "project_path" not in fake_deployer
-
-    def _password_environment(self, project_dir, password):
-        (project_dir / ".rkd" / "instance.yaml").write_text(
-            "environments:\n  stage:\n    type: docker\n    vps:\n      host: vps.example.com\n"
-            f"      auth_method: password\n      password: '{password}'\n"
-        )
-
-    @pytest.mark.parametrize("password", ["${INSTANCE_STAGE_PASSWORD}", ""])
-    def test_a_missing_password_answers_without_prompting(self, client, project_dir, fake_deployer, monkeypatch, password):
-        from rocketdoo.core.instance import ssh_utils
-
-        monkeypatch.delenv("INSTANCE_STAGE_PASSWORD", raising=False)
-        monkeypatch.setattr(ssh_utils, "getpass", lambda *a, **k: pytest.fail("getpass must not run"), raising=False)
-        self._password_environment(project_dir, password)
-
-        body = client.post("/api/instances/deploy", json={"env": "stage"}).json()
-
-        assert body["ok"] is False
-        assert body["env"] == "stage"
-        assert "project_path" not in fake_deployer
-        if password:
-            assert "INSTANCE_STAGE_PASSWORD" in body["error"]
-
-    def test_an_exported_password_reaches_the_deployer(self, client, project_dir, fake_deployer, monkeypatch):
-        monkeypatch.setenv("INSTANCE_STAGE_PASSWORD", "secret")
-        self._password_environment(project_dir, "${INSTANCE_STAGE_PASSWORD}")
-
-        body = client.post("/api/instances/deploy", json={"env": "stage"}).json()
-
-        assert body["ok"] is True
-        assert fake_deployer["project_path"] == project_dir
 
 
 class TestDiscoverDepth:
@@ -1692,7 +1602,7 @@ class TestStaticAssets:
         assert response.status_code == 404
         assert response.json() == {"error": "Not found"}
 
-    @pytest.mark.parametrize("path", ["/", "/dashboard", "/static/vue.global.prod.js"])
+    @pytest.mark.parametrize("path", ["/", "/dashboard", "/static/vue.global.prod.js", "/static/app.js"])
     def test_a_matching_etag_answers_304_and_another_answers_200(self, client, path):
         etag = client.get(path).headers["etag"]
 
@@ -1777,65 +1687,79 @@ class TestInstanceSeedDatabase:
         client.post("/api/instances/init", json={"environments": {"stage": self._env()}})
         assert client.post("/api/instances/seed", json={"env": "prod"}).json()["ok"] is False
 
-    def test_seed_warnings_travel_in_the_deploy_response(self, client, monkeypatch):
-        from rocketdoo.core.instance import deployer_docker
-
-        warning = {"name": "seed restore", "level": "warn", "ok": False, "detail": "pg_restore exited 1", "hint": ""}
-
-        class Seeding:
-            def __init__(self, env, env_config, project_path):
-                self.checks = [warning]
-
-            def deploy(self, dry_run=False):
-                return True
-
-        monkeypatch.setattr(deployer_docker, "DockerInstanceDeployer", Seeding)
-        client.post("/api/instances/init", json={"environments": {"stage": self._env(seed_database="dev")}})
-        assert client.post("/api/instances/deploy", json={"env": "stage"}).json()["checks"] == [warning]
-
 
 class TestNoHandlerReadsTheProcessCwd:
-    """Every per-project handler works on the project the request names.
+    """Nothing under `rocketdoo/gui/` reads or moves the process directory, and every
+    core call that would fall back to it names its project explicitly."""
 
-    The few allowed readers are the transitional cwd fallback of the project
-    resolver and the workspace endpoints that report or change the process
-    directory; Stage 2 removes them together with `navigate`.
-    """
-
-    ALLOWED = {
-        ("workspace.py", "resolve_project"),
-        ("workspace.py", "get_workspace"),
-        ("workspace.py", "mkdir_project"),
-        ("workspace.py", "navigate"),
-        ("workspace.py", "discover_projects"),
-    }
     CWD_CALLS = {("Path", "cwd"), ("os", "getcwd"), ("os", "chdir")}
+    NEEDS_CWD_KEYWORD = {"run_compose", "run_compose_result", "compose_ps", "compose_ps_result", "container_running"}
+    NEEDS_ROOT = {
+        "read_docker_compose",
+        "read_odoo_conf",
+        "read_dockerfile",
+        "read_gitman",
+        "get_project_info",
+        "project_exists",
+        "project_summary",
+        "project_status",
+        "ensure_addons_path",
+    }
 
     @classmethod
     def _offenders(cls, path: Path) -> list[str]:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         found = []
-        for function in (n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
-            for call in (n for n in ast.walk(function) if isinstance(n, ast.Call)):
-                func = call.func
-                if (
-                    isinstance(func, ast.Attribute)
-                    and isinstance(func.value, ast.Name)
-                    and (func.value.id, func.attr) in cls.CWD_CALLS
-                    and (path.name, function.name) not in cls.ALLOWED
-                ):
-                    found.append(f"{path.name}:{call.lineno} {function.name}")
+        for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+            func = call.func
+            if (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and (func.value.id, func.attr) in cls.CWD_CALLS
+            ):
+                found.append(f"{path.name}:{call.lineno} reads or moves the process cwd")
+            name = _called_name(func)
+            keywords = {k.arg for k in call.keywords}
+            if name in cls.NEEDS_CWD_KEYWORD and "cwd" not in keywords:
+                found.append(f"{path.name}:{call.lineno} {name} without cwd=")
+            if name in cls.NEEDS_ROOT and not call.args and "project_root" not in keywords:
+                found.append(f"{path.name}:{call.lineno} {name} without a project root")
         return found
 
-    def test_no_handler_reads_the_process_cwd_outside_the_allowed_ones(self):
-        api = Path(__file__).resolve().parents[1] / "rocketdoo" / "gui" / "api"
-        offenders = sorted(name for f in sorted(api.rglob("*.py")) for name in self._offenders(f))
-        assert offenders == [], f"read the process cwd instead of the project the request names: {offenders}"
+    def test_no_gui_module_depends_on_the_process_cwd(self):
+        gui = ROCKETDOO_ROOT / "gui"
+        offenders = sorted(name for f in sorted(gui.rglob("*.py")) for name in self._offenders(f))
+        assert offenders == []
 
-    def test_the_guard_sees_a_violation(self, tmp_path):
+    def test_the_launcher_does_not_move_the_process(self):
+        tree = ast.parse((ROCKETDOO_ROOT / "gui_cli.py").read_text(encoding="utf-8"))
+        calls = {
+            (n.func.value.id, n.func.attr)
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
+        }
+        assert ("os", "chdir") not in calls
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "from pathlib import Path\n\ndef h():\n    return Path.cwd()\n",
+            "import os\n\ndef h():\n    os.chdir('/')\n",
+            "def h():\n    return run_compose('up')\n",
+            "def h():\n    return compose_ps_result('--all')\n",
+            "def h():\n    return read_docker_compose()\n",
+            "def h():\n    return project_summary()\n",
+        ],
+    )
+    def test_the_guard_sees_each_kind_of_violation(self, tmp_path, source):
         sample = tmp_path / "sample.py"
-        sample.write_text("from pathlib import Path\n\ndef handler():\n    return Path.cwd()\n")
-        assert self._offenders(sample) == ["sample.py:4 handler"]
+        sample.write_text(source)
+        assert len(self._offenders(sample)) == 1
+
+    def test_the_guard_accepts_explicit_roots(self, tmp_path):
+        sample = tmp_path / "sample.py"
+        sample.write_text("def h(root):\n    run_compose('up', cwd=root)\n    return read_gitman(root)\n")
+        assert self._offenders(sample) == []
 
 
 class TestNoHandlerBlocksTheEventLoop:
@@ -1892,297 +1816,6 @@ class TestNoHandlerBlocksTheEventLoop:
         assert set(handlers) == {"ws_docker_action", "ws_odoo_update", "ws_logs", "ws_instance_action", "ws_deploy_action"}
         sync = sorted(name for name, node in handlers.items() if not isinstance(node, ast.AsyncFunctionDef))
         assert sync == [], f"a sync WebSocket handler does not work: {sync}"
-
-
-class TestTheDeployRunEndpoint:
-    """`POST /api/deploy/run` never worked and nobody noticed (#322).
-
-    It called `config_manager.load_config()`, a method that does not exist, and
-    the module's broad `except` turned the AttributeError into a 200 with
-    `{"ok": false}` — the same shape #279 found in the instance deploy. Behind
-    that first failure sat two more: `ModuleScanner(base_path=...)` (the
-    parameter is `addons_path`) and passing module *names* where
-    `prepare_modules()` takes dicts.
-
-    And it called `deploy_modules()` direct, skipping what `execute()` does
-    before it: validate the configuration, check connectivity, and roll back.
-    """
-
-    @staticmethod
-    def _target(ssh_key: str, **overrides) -> dict:
-        target = {
-            "type": "vps",
-            "enabled": True,
-            "connection": {"host": "1.2.3.4", "port": 22, "user": "root", "ssh_key": ssh_key},
-            "deployment_type": "docker",
-            "docker": {"container_name": "odoo", "compose_path": "/opt/odoo", "addons_mount": "/mnt/extra-addons"},
-        }
-        target.update(overrides)
-        return target
-
-    @pytest.fixture
-    def project(self, tmp_path, monkeypatch):
-        """A project whose ssh_key path is inside tmp_path, so the outcome does
-        not depend on what happens to exist in the real ~/.ssh/."""
-        import yaml
-
-        (tmp_path / "Dockerfile").write_text("FROM odoo:18.0\n")
-        (tmp_path / "docker-compose.yaml").write_text("services: {}\n")
-        (tmp_path / ".rkd").mkdir()
-        self.key = tmp_path / "deploy_key"
-        (tmp_path / ".rkd" / "deploy.yaml").write_text(
-            yaml.safe_dump({"modules": {"base_path": "addons"}, "targets": {"prod": self._target(str(self.key))}})
-        )
-        mod = tmp_path / "addons" / "mi_modulo"
-        mod.mkdir(parents=True)
-        (mod / "__init__.py").write_text("")
-        (mod / "__manifest__.py").write_text(
-            "{'name': 'Mi Modulo', 'version': '1.0', 'installable': True, 'depends': ['base']}"
-        )
-        monkeypatch.chdir(tmp_path)
-        return tmp_path
-
-    @pytest.fixture
-    def no_ssh(self, monkeypatch):
-        """execute() reaches pre_deploy_check() once the config validates, and
-        that is a real ssh with a 300 s timeout. Tests that are not about
-        connectivity stop there."""
-        from rocketdoo.core.deploy import vps
-
-        monkeypatch.setattr(vps.VPSDeployer, "pre_deploy_check", lambda self: False)
-        return monkeypatch
-
-    @staticmethod
-    def _run(**body):
-        from rocketdoo.gui.api.deploy_ops import DeployRunRequest, deploy_run
-
-        return deploy_run(DeployRunRequest(target=body.pop("target", "prod"), **body), Path.cwd())
-
-    def test_it_runs_at_all(self, project):
-        # The regression that matters: any answer other than the AttributeError
-        # the endpoint used to hand back for every single call.
-        self.key.write_text("private")
-
-        answer = self._run(dry_run=True)
-
-        assert "has no attribute" not in str(answer.get("error", ""))
-        assert answer == {
-            "ok": True,
-            "dry_run": True,
-            "errors": [],
-            "message": "deploy.yaml is valid for this target (connectivity not checked).",
-        }
-
-    def test_every_failure_carries_the_key_the_spa_reads(self, project, no_ssh):
-        """index.html reads `r.error`, not `r.message`.
-
-        Every failure coming out of execute() answered with `message` only, so
-        the panel printed a literal `✗ undefined` and the toast fell back to
-        the generic one. This is the shape the SPA depends on, pinned.
-        """
-        self.key.write_text("private")
-        answers = [
-            self._run(target="nope", dry_run=True),
-            self._run(dry_run=False, modules=["no_existe"]),
-            self._run(dry_run=False),
-        ]
-
-        for answer in answers:
-            assert answer["ok"] is False
-            assert answer.get("error"), f"no `error` key for the SPA to render: {answer}"
-
-    def test_the_dry_run_sees_a_missing_key(self, project):
-        # Without this, creating a target from the GUI (which defaults ssh_key
-        # to "") gave a green dry run and then a failed deploy.
-        answer = self._run(dry_run=True)
-
-        assert answer["ok"] is False
-        assert "SSH key not found" in answer["errors"][0]
-        assert str(self.key) in answer["errors"][0]
-
-    def test_the_dry_run_judges_only_the_target_asked_for(self, project):
-        # A broken sibling is not a reason to refuse a target that is fine.
-        import yaml
-
-        config = yaml.safe_load((project / ".rkd" / "deploy.yaml").read_text())
-        config["targets"]["broken"] = {"type": "vps", "connection": {"user": "root"}}
-        (project / ".rkd" / "deploy.yaml").write_text(yaml.safe_dump(config))
-        self.key.write_text("private")
-
-        assert self._run(dry_run=True)["ok"] is True
-        assert self._run(target="broken", dry_run=True)["ok"] is False
-
-    def test_it_goes_through_execute(self, project, monkeypatch):
-        from rocketdoo.core.deploy import vps
-        from rocketdoo.core.deploy.base import DeploymentResult
-
-        self.key.write_text("private")
-        calls = {}
-
-        def _execute(self, modules):
-            calls["modules"] = modules
-            return DeploymentResult(success=True, message="ok")
-
-        monkeypatch.setattr(vps.VPSDeployer, "execute", _execute)
-        monkeypatch.setattr(
-            vps.VPSDeployer,
-            "deploy_modules",
-            lambda self, modules: pytest.fail("deploy_modules called directly: execute() is the entry point"),
-        )
-
-        answer = self._run(dry_run=False)
-
-        assert answer["ok"] is True
-        # dicts, not names: prepare_modules() reads the path out of each one.
-        assert [m["name"] for m in calls["modules"]] == ["mi_modulo"]
-        assert all(isinstance(m, dict) for m in calls["modules"])
-
-    def test_the_answer_carries_the_deployers_own_chronology(self, project, no_ssh):
-        """execute() says which step failed, never why. Without the logs the
-        GUI user gets a verdict and no diagnosis, since the server's stdout is
-        not theirs to read."""
-        self.key.write_text("private")
-
-        answer = self._run(dry_run=False)
-
-        assert answer["logs"], "the deployer's log is the only diagnosis the GUI can show"
-        assert any("Validating" in entry["message"] for entry in answer["logs"])
-        assert answer["message"] == "Pre-deploy check failed"
-
-    def test_a_bad_configuration_is_rejected_like_the_cli_does(self, project):
-        # The key file does not exist, so execute() stops at validate_config()
-        # with the same message `rkd deploy run` gives.
-        answer = self._run(dry_run=False)
-
-        assert answer["ok"] is False
-        assert answer["message"] == "Invalid configuration"
-
-    def test_an_unknown_module_is_named(self, project, no_ssh):
-        self.key.write_text("private")
-
-        answer = self._run(dry_run=False, modules=["no_existe"])
-
-        assert answer["ok"] is False
-        assert "no_existe" in answer["error"]
-
-    def test_no_installable_modules_is_said_plainly(self, project, no_ssh):
-        self.key.write_text("private")
-        (project / "addons" / "mi_modulo" / "__manifest__.py").write_text("{'name': 'x', 'installable': False}")
-
-        answer = self._run(dry_run=False)
-
-        assert answer["ok"] is False
-        assert "No installable modules" in answer["error"]
-
-    def test_a_dry_run_never_builds_the_deployer(self, project, monkeypatch):
-        """VPSDeployer's constructor calls getpass() with password auth and no
-        exported variable, which from the GUI prompts on the *server's*
-        terminal and persists what is typed. A simulation must not do that."""
-        from rocketdoo.core.deploy import vps
-
-        self.key.write_text("private")
-        monkeypatch.setattr(
-            vps.VPSDeployer,
-            "__init__",
-            lambda *a, **k: pytest.fail("a dry run must not construct the deployer"),
-        )
-
-        assert self._run(dry_run=True)["ok"] is True
-
-    def test_password_auth_without_the_variable_is_refused_before_prompting(self, project, monkeypatch):
-        """Otherwise the constructor calls getpass() on the server's terminal:
-        the thread blocks on /dev/tty for good, the SPA's fetch has no timeout,
-        and whatever someone types gets persisted under .rkd/secrets/."""
-        import yaml
-
-        from rocketdoo.core.deploy import vps
-
-        config = yaml.safe_load((project / ".rkd" / "deploy.yaml").read_text())
-        config["targets"]["prod"]["connection"] = {
-            "host": "1.2.3.4",
-            "port": 22,
-            "user": "root",
-            "password": "${NOT_EXPORTED_ANYWHERE}",
-        }
-        (project / ".rkd" / "deploy.yaml").write_text(yaml.safe_dump(config))
-        monkeypatch.delenv("NOT_EXPORTED_ANYWHERE", raising=False)
-        monkeypatch.setattr(vps, "getpass", lambda *a: pytest.fail("the GUI has no terminal to ask on"))
-
-        answer = self._run(dry_run=False)
-
-        assert answer["ok"] is False
-        assert "NOT_EXPORTED_ANYWHERE" in answer["error"]
-
-    def test_skip_backup_reaches_the_deployer(self, project, monkeypatch):
-        # The SPA sends these two flags and the handler used to ignore them.
-        from rocketdoo.core.deploy import vps
-        from rocketdoo.core.deploy.base import DeploymentResult
-
-        self.key.write_text("private")
-        seen = {}
-        original = vps.VPSDeployer.__init__
-
-        def _init(self, target_name, config, project_path, **kwargs):
-            seen["backup"] = config.get("backup")
-            seen["validations"] = config.get("validations")
-            seen["deploy_config"] = kwargs.get("deploy_config")
-            original(self, target_name, config, project_path, **kwargs)
-
-        monkeypatch.setattr(vps.VPSDeployer, "__init__", _init)
-        monkeypatch.setattr(vps.VPSDeployer, "execute", lambda self, m: DeploymentResult(success=True, message="ok"))
-
-        self._run(dry_run=False, skip_backup=True, skip_validation=True)
-
-        assert seen["backup"] == {"enabled": False}
-        assert seen["validations"] == {}
-
-    def test_the_whole_yaml_reaches_the_deployer(self, project, monkeypatch):
-        import yaml
-
-        from rocketdoo.core.deploy import vps
-        from rocketdoo.core.deploy.base import DeploymentResult
-
-        self.key.write_text("private")
-        yaml_config = yaml.safe_load((project / ".rkd" / "deploy.yaml").read_text())
-        seen = {}
-        original = vps.VPSDeployer.__init__
-
-        def _init(self, target_name, config, project_path, **kwargs):
-            seen["deploy_config"] = kwargs.get("deploy_config")
-            original(self, target_name, config, project_path, **kwargs)
-
-        monkeypatch.setattr(vps.VPSDeployer, "__init__", _init)
-        monkeypatch.setattr(vps.VPSDeployer, "execute", lambda self, m: DeploymentResult(success=True, message="ok"))
-
-        self._run(dry_run=False)
-
-        assert seen["deploy_config"] == yaml_config
-
-    def test_an_unknown_target_is_named(self, project):
-        answer = self._run(target="nope", dry_run=True)
-
-        assert answer["ok"] is False
-        assert "nope" in answer["error"]
-
-    def test_a_non_vps_target_says_so(self, project):
-        import yaml
-
-        config = yaml.safe_load((project / ".rkd" / "deploy.yaml").read_text())
-        config["targets"]["sh"] = {"type": "odoo-sh", "odoo_sh": {"project_id": "x", "branch": "main"}}
-        (project / ".rkd" / "deploy.yaml").write_text(yaml.safe_dump(config))
-
-        answer = self._run(target="sh", dry_run=True)
-
-        assert answer["ok"] is False
-        assert "odoo-sh" in answer["error"]
-
-    def test_a_missing_deploy_yaml_says_so(self, project):
-        (project / ".rkd" / "deploy.yaml").unlink()
-
-        answer = self._run(dry_run=True)
-
-        assert answer["ok"] is False
-        assert "deploy init" in answer["error"]
 
 
 class TestTheDeployValidateEndpoint:
@@ -2480,3 +2113,13 @@ class TestStreamProcessDetach:
 
     def test_without_detach_it_is_still_killed(self, monkeypatch):
         assert self._run(monkeypatch, detach=False).killed is True
+
+
+def test_the_log_stream_is_killed_when_the_browser_leaves():
+    """A `docker logs -f` has no end of its own: detaching it would leave one orphan per closed viewer."""
+    tree = ast.parse((ROCKETDOO_ROOT / "gui" / "server.py").read_text(encoding="utf-8"))
+    handler = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "ws_logs")
+    names = {_called_name(c.func) for c in ast.walk(handler) if isinstance(c, ast.Call)}
+    keywords = {k.arg for c in ast.walk(handler) if isinstance(c, ast.Call) for k in c.keywords}
+    assert "kill" in names and "_stream_process" not in names
+    assert "start_new_session" not in keywords

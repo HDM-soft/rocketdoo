@@ -122,3 +122,65 @@ def green_preflight(monkeypatch):
     # A Docker build runs `--ssh default`, which aborts without an agent
     # socket, so the blocking check is part of what "green" means here.
     monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/rkd-test-agent.sock")
+
+
+class ProjectClient:
+    """A TestClient bound to one project directory.
+
+    The GUI refuses a request that names no registered project, so every call
+    carries `?project=<dir>` unless the test passes its own. A directory that
+    is not a project yet gets the two files that make it one, unless `stub=False`.
+    """
+
+    def __init__(self, app, root: Path, stub: bool = True):
+        from fastapi.testclient import TestClient
+
+        self.app = app
+        self.root = Path(root)
+        self.stub = stub
+        self._client = TestClient(app, headers={"X-RKD-Token": app.state.rkd_token})
+        app.state.projects.add(str(self.root.resolve()))
+
+    def _prepare(self, url: str) -> str:
+        if "project=" in url:
+            return url
+        if self.stub:
+            for name, content in (("Dockerfile", "FROM odoo:18.0\n"), ("docker-compose.yaml", "services: {}\n")):
+                if not (self.root / name).exists():
+                    (self.root / name).write_text(content)
+        from urllib.parse import quote
+
+        return f"{url}{'&' if '?' in url else '?'}project={quote(str(self.root.resolve()), safe='')}"
+
+    def request(self, method, url, **kwargs):
+        return self._client.request(method, self._prepare(url), **kwargs)
+
+    def get(self, url, **kwargs):
+        return self.request("GET", url, **kwargs)
+
+    def post(self, url, **kwargs):
+        return self.request("POST", url, **kwargs)
+
+    def patch(self, url, **kwargs):
+        return self.request("PATCH", url, **kwargs)
+
+    def put(self, url, **kwargs):
+        return self.request("PUT", url, **kwargs)
+
+    def delete(self, url, **kwargs):
+        return self.request("DELETE", url, **kwargs)
+
+    def websocket_connect(self, url, *args, **kwargs):
+        return self._client.websocket_connect(self._prepare(url), *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+
+@pytest.fixture
+def bare_client(project_dir):
+    """Same as a project client, but the directory is registered and left empty."""
+    from rocketdoo.gui.server import create_app
+
+    app = create_app()
+    return ProjectClient(app, project_dir, stub=False)

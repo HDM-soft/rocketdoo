@@ -36,6 +36,7 @@ fastapi_testclient = pytest.importorskip("fastapi.testclient")
 from rocketdoo import traefik_cli  # noqa: E402
 from rocketdoo.core import traefik as core_traefik  # noqa: E402
 from rocketdoo.gui.server import create_app  # noqa: E402
+from tests.conftest import ProjectClient  # noqa: E402
 from tests.test_templates import assert_snapshot  # noqa: E402
 
 # `_project_name()` falls back to `Path.cwd().name` without a `name:` key,
@@ -94,9 +95,8 @@ def _normalize_tmp(text: str, project_root: Path) -> str:
 
 
 def _gui_client():
-    """The app reads `Path.cwd()`, which `project_dir` has already moved."""
-    app = create_app()
-    return fastapi_testclient.TestClient(app, headers={"X-RKD-Token": app.state.rkd_token})
+    root = Path.cwd()
+    return ProjectClient(create_app(initial_dir=root), root)
 
 
 class TestTraefikOnGuards:
@@ -379,10 +379,10 @@ class TestGuiOnGuards:
         assert calls == []
 
     def test_refuses_without_a_compose_file(self, calls, project_dir):
-        client = _gui_client()
-        body = client.post("/api/traefik/on", json={"mode": "local", "domain": "demo.local"}).json()
+        client = ProjectClient(create_app(), project_dir, stub=False)
+        response = client.post("/api/traefik/on", json={"mode": "local", "domain": "demo.local"})
 
-        assert body["ok"] is False
+        assert response.status_code == 404
         assert calls == []
         assert not (project_dir / ".rkd").exists()
 
