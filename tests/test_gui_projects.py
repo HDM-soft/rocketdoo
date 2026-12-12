@@ -1080,8 +1080,6 @@ def test_mkdir_requires_an_absolute_base_dir(two_projects):
 
 
 def test_every_project_route_refuses_a_request_without_a_project(two_projects):
-    from fastapi.routing import APIRoute
-
     exempt = {
         "/api/workspace",
         "/api/version",
@@ -1092,15 +1090,13 @@ def test_every_project_route_refuses_a_request_without_a_project(two_projects):
         "/api/setup/port/suggest",
     }
     checked = 0
-    for route in two_projects.client.app.routes:
-        if not isinstance(route, APIRoute) or not route.path.startswith("/api/"):
+    for path, operations in two_projects.client.app.openapi()["paths"].items():
+        if not path.startswith("/api/") or path in exempt or path.startswith("/api/workspace/"):
             continue
-        if route.path in exempt or route.path.startswith("/api/workspace/"):
-            continue
-        method = sorted(route.methods - {"HEAD", "OPTIONS"})[0].lower()
-        url = route.path.replace("{env}", "stage").replace("{name}", "x").replace("{action}", "start")
+        method = sorted(operations)[0]
+        url = path.replace("{env}", "stage").replace("{name}", "x").replace("{action}", "start")
         response = getattr(two_projects.client, method)(f"{url}?project=", **({"json": {}} if method != "get" else {}))
-        assert response.status_code == 404, f"{method} {route.path} answered {response.status_code}"
+        assert response.status_code == 404, f"{method} {path} answered {response.status_code}"
         checked += 1
     assert checked > 25
 
