@@ -36,6 +36,21 @@ una API que:
   un deploy de módulos vía `VPSDeployer`; `pack_ops.py` ejecuta `rkd pack`/`rkd unpack` (dump de
   base de datos y filestore).
 
+**El proyecto sobre el que opera cada request (parámetro `project`).** Los endpoints por
+proyecto aceptan `?project=<ruta absoluta>`. La barrera es la **membresía en un registro**, no una
+validación de forma: la ruta se resuelve (`resolve(strict=True)`: sigue symlinks, elimina `..`) y
+tiene que estar en `app.state.projects`, que sólo contiene rutas que el propio servidor vio (el
+directorio de arranque si es un proyecto, lo que devolvió `discover`, lo creado por `mkdir`, lo
+aceptado por `navigate`) y, salvo `setup/scaffold` y `setup/init`, debe ser un proyecto rkd. Una ruta
+relativa, inexistente, no registrada o que resuelve fuera del registro da 404 / `[error] unknown
+project` sin ejecutar nada. **Límite:** el registro no es una barrera fuerte contra quien tiene el
+token: `discover` acepta cualquier `base_dir` y registra cualquier directorio que parezca un proyecto
+rkd, así que con el token se puede registrar uno y operar sobre él. Lo que evita es que el navegador
+(o un enlace armado) opere sobre rutas arbitrarias que no sean proyectos, o que `..` o un symlink
+apunten a otro lado. `navigate` y `mkdir` registran directorios arbitrarios, y sobre ellos `setup/scaffold` y `setup/init` escriben: es la misma capacidad que ya existía antes del parámetro `project`, protegida por el token. El token sigue siendo la barrera real. Los deploys por WebSocket
+(`/ws/instance/deploy`, `/ws/deploy/run`) validan entorno, target y módulos por membresía contra los
+archivos del propio proyecto y corren la CLI sin shell y sin terminal.
+
 Cualquier proceso capaz de hablar con `127.0.0.1:8070` — no solo un navegador — puede invocar
 todo esto. CORS es una política que **solo respetan los navegadores**; un script local
 (`curl`, `python-requests`) no la ve.

@@ -1,11 +1,12 @@
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from rocketdoo.core import traefik as core_traefik
 from rocketdoo.core.service import ServiceError
+from rocketdoo.gui.api.workspace import project_root
 
 router = APIRouter()
 
@@ -21,14 +22,14 @@ def _failed(exc: ServiceError) -> dict:
 
 
 @router.get("/status")
-def traefik_status():
-    result = core_traefik.status(Path.cwd())
+def traefik_status(root: Path = Depends(project_root)):
+    result = core_traefik.status(root)
     return {
         "enabled": result["enabled"],
         "mode": result["mode"],
         "domain": result["domain"],
         "override_exists": result["override_exists"],
-        "traefik_compose_exists": (Path.cwd() / "traefik" / "docker-compose.yml").exists(),
+        "traefik_compose_exists": (root / "traefik" / "docker-compose.yml").exists(),
     }
 
 
@@ -39,7 +40,7 @@ class TraefikOnRequest(BaseModel):
 
 
 @router.post("/on")
-def traefik_on(body: TraefikOnRequest):
+def traefik_on(body: TraefikOnRequest, root: Path = Depends(project_root)):
     """Enable Traefik reverse proxy (equivalent to rkd traefik on).
 
     A plain `def`, not `async`: enable() runs two `docker compose up -d`
@@ -48,7 +49,7 @@ def traefik_on(body: TraefikOnRequest):
     streaming included, for as long as it takes.
     """
     try:
-        report = core_traefik.enable(Path.cwd(), mode=body.mode, domain=body.domain, email=body.email or "")
+        report = core_traefik.enable(root, mode=body.mode, domain=body.domain, email=body.email or "")
     except ServiceError as exc:
         return _failed(exc)
 
@@ -69,10 +70,10 @@ def traefik_on(body: TraefikOnRequest):
 
 
 @router.post("/off")
-def traefik_off():
+def traefik_off(root: Path = Depends(project_root)):
     """Disable Traefik (equivalent to rkd traefik off)."""
     try:
-        removed = core_traefik.disable(Path.cwd())
+        removed = core_traefik.disable(root)
     except ServiceError as exc:
         return _failed(exc)
     return {"ok": True, "removed": removed}
