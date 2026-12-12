@@ -21,14 +21,6 @@ from rocketdoo.core.compose import compose_path
 console = Console()
 
 
-def _is_wsl2() -> bool:
-    """Only `traefik guide` needs this: which hosts file the user must edit."""
-    try:
-        return "microsoft" in Path("/proc/version").read_text().lower()
-    except Exception:
-        return False
-
-
 _custom_style = Style(
     [
         ("qmark", "fg:#673ab7 bold"),
@@ -256,9 +248,8 @@ def traefik_guide():
       - Linux /etc/hosts
       - WSL2: both WSL2 and Windows hosts files
     """
-    config = core_traefik.load_config()
-    domain = config.get("domain", "myproject.local")
-    is_wsl = _is_wsl2()
+    guide = core_traefik.hosts_guide()
+    domain, is_wsl = guide["domain"], guide["wsl"]
 
     console.print()
     console.print(
@@ -274,18 +265,18 @@ def traefik_guide():
     # ── Linux / WSL2 /etc/hosts ──
     console.print()
     console.print("[bold]Step 1[/bold] — Add to [cyan]/etc/hosts[/cyan] (Linux / WSL2 terminal)\n")
-    console.print(f'  [dim]$[/dim] [green]echo "127.0.0.1  {domain}" | sudo tee -a /etc/hosts[/green]\n')
+    console.print(f"  [dim]$[/dim] [green]{guide['linux']}[/green]\n")
     console.print(f"  [dim]Verify:[/dim] [green]ping -c 1 {domain}[/green]\n")
 
     # ── WSL2: Windows hosts file ──
     if is_wsl:
-        win_hosts = r"C:\Windows\System32\drivers\etc\hosts"
+        win_hosts = guide["windows_hosts"]
         console.print("[bold]Step 2[/bold] — Add to [cyan]Windows hosts file[/cyan] (required for browser access in WSL2)\n")
         console.print("  Open [bold]PowerShell as Administrator[/bold] and run:\n")
-        console.print(f"  [green]Add-Content -Path '{win_hosts}' -Value '127.0.0.1  {domain}'[/green]\n")
+        console.print(f"  [green]{guide['windows']}[/green]\n")
         console.print("  [dim]Or open the file manually:[/dim]")
         console.print(f"  [green]notepad.exe {win_hosts}[/green]")
-        console.print(f"  [dim]And add the line:[/dim] [cyan]127.0.0.1  {domain}[/cyan]\n")
+        console.print(f"  [dim]And add the line:[/dim] [cyan]{guide['line']}[/cyan]\n")
         console.print("[bold]Step 3[/bold] — Verify from Windows\n")
         console.print(f"  [dim]Open browser:[/dim] [cyan underline]http://{domain}[/cyan underline]")
         console.print(f"  [dim]Or PowerShell:[/dim] [green]Test-Connection {domain}[/green]\n")

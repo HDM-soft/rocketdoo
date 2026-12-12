@@ -15,7 +15,7 @@ from starlette.routing import get_route_path
 from rocketdoo import __version__
 from rocketdoo.core.project_info import project_exists
 from rocketdoo.gui.api.deploy_ops import build_deploy_run_command
-from rocketdoo.gui.api.instances import build_deploy_command, build_import_command
+from rocketdoo.gui.api.instances import build_deploy_command, build_import_command, build_traefik_command
 from rocketdoo.gui.api.workspace import resolve_project
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -174,7 +174,12 @@ def _asset_response(request: Request, asset: tuple[bytes, dict[str, str], str], 
     return Response(content, media_type=media_type, headers=headers)
 
 
-def create_app(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str | None = None) -> FastAPI:
+def create_app(
+    host: str = "127.0.0.1",
+    port: int = DEFAULT_PORT,
+    token: str | None = None,
+    initial_dir: Path | None = None,
+) -> FastAPI:
     app = FastAPI(
         title="Rocketdoo GUI",
         version=__version__,
@@ -191,8 +196,8 @@ def create_app(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str | N
 
     app.state.projects = set()
     app.state.initial_project = ""
-    if project_exists(Path.cwd()):
-        app.state.initial_project = str(Path.cwd().resolve())
+    if initial_dir is not None and project_exists(Path(initial_dir)):
+        app.state.initial_project = str(Path(initial_dir).resolve())
         app.state.projects.add(app.state.initial_project)
 
     # Added before CORSMiddleware so it ends up as the inner layer: CORS stays
@@ -227,6 +232,7 @@ def create_app(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str | N
         "build": ["docker", "compose", "build"],
         "rebuild": ["docker", "compose", "up", "-d", "--build"],
         "down": ["docker", "compose", "down"],
+        "down-volumes": ["docker", "compose", "down", "-v"],
         "restart": ["docker", "compose", "restart"],
         "stop": ["docker", "compose", "stop"],
         "pull": ["docker", "compose", "pull"],
@@ -285,7 +291,7 @@ def create_app(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str | N
             return
         if action in _SYNC_BEFORE:
             await _sync_addons_path(websocket, root)
-        await _stream_process(websocket, cmd, cwd=root)
+        await _stream_process(websocket, cmd, timeout=None, cwd=root, detach=True)
 
     @app.websocket("/ws/odoo/update")
     async def ws_odoo_update(websocket: WebSocket, module: str, db: str, project: str = ""):
@@ -304,7 +310,7 @@ def create_app(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str | N
         if error:
             await _refuse(websocket, error)
             return
-        await _stream_process(websocket, cmd, cwd=root)
+        await _stream_process(websocket, cmd, timeout=None, cwd=root, detach=True)
 
     @app.websocket("/ws/instance/{action}")
     async def ws_instance_action(
@@ -317,7 +323,7 @@ def create_app(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str | N
         dry_run: bool = False,
     ):
         await websocket.accept()
-        if action not in ("import-db", "deploy"):
+        if action not in ("import-db", "deploy", "traefik"):
             await _refuse(websocket, f"Unknown action: {action}")
             return
         root = _project(project)
@@ -326,6 +332,8 @@ def create_app(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str | N
             return
         if action == "import-db":
             cmd, error = await run_in_threadpool(build_import_command, root, env, from_env, file, dry_run)
+        elif action == "traefik":
+            cmd, error = await run_in_threadpool(build_traefik_command, root, env)
         else:
             cmd, error = await run_in_threadpool(build_deploy_command, root, env, dry_run)
         if error:
@@ -399,8 +407,8 @@ def create_app(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str | N
     # with every slot busy the page itself stopped loading (#327).
     assets = {path.name: _load_asset(path) for path in STATIC_DIR.iterdir() if path.is_file()}
 
-    # The SPA is one file with a fixed name, so without "no-cache" the browser
-    # keeps serving its stored copy across upgrades. It does not disable
+    # The SPA files have fixed names, so without "no-cache" the browser
+    # keeps serving its stored copies across upgrades. It does not disable
     # caching, it requires revalidation: an unchanged file still answers 304.
     def _spa(request: Request):
         index = assets.get("index.html")
@@ -421,7 +429,7 @@ def create_app(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str | N
         asset = assets.get(name)
         if asset is None:
             return JSONResponse({"error": "Not found"}, status_code=404)
-        return _asset_response(request, asset)
+        return _asset_response(request, asset, _SPA_HEADERS)
 
     @app.get("/{path:path}")
     async def spa_fallback(request: Request, path: str):

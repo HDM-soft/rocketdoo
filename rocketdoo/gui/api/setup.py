@@ -69,6 +69,38 @@ def suggest_port(start: int = 8069):
         return {"port": start}
 
 
+@router.get("/profiles")
+def get_profiles():
+    """The profile matrix and the PostgreSQL versions each Odoo release accepts."""
+    from rocketdoo.core.models.profiles import PROFILES, RELEASES, ProfileCatalog
+
+    profiles = [
+        {
+            "name": row["name"],
+            "description": PROFILES[row["name"]].description,
+            "odoo_version": row["odoo_version"],
+            "edition": row["edition"],
+            "db_version": row["db_version"],
+            "odoo_port": PROFILES[row["name"]].odoo_port,
+            "vsc_port": PROFILES[row["name"]].vsc_port,
+            "restart": PROFILES[row["name"]].restart,
+            "golden": row["golden"],
+            "notes": PROFILES[row["name"]].notes(),
+        }
+        for row in ProfileCatalog().rows()
+    ]
+    releases = [
+        {
+            "odoo_version": release.odoo_version,
+            "postgres_minimum": release.postgres_minimum,
+            "postgres_recommended": release.postgres_recommended,
+            "postgres_supported": release.supported_postgres(),
+        }
+        for release in RELEASES.values()
+    ]
+    return {"profiles": profiles, "releases": releases}
+
+
 class ScaffoldRequest(BaseModel):
     template: str = "basic"
     force: bool = False
@@ -116,8 +148,19 @@ def init_project(body: InitRequest, root: Path = Depends(project_dir)):
     template rendering / setup functions that init_project.py uses.
     """
     try:
+        from rocketdoo.core.gitignore_manager import ensure_gitignore
+        from rocketdoo.core.models.profiles import check_compatibility
+
+        try:
+            problem = check_compatibility(body.odoo_version, body.db_version)
+        except ValueError as e:
+            problem = str(e)
+        if problem:
+            return {"ok": False, "error": problem}
+
         cwd = root
         tpl = _templates_dir()
+        gitignore, _ = ensure_gitignore(cwd)
 
         project_name = body.project_name.lower().strip()
         context = {
@@ -160,7 +203,7 @@ def init_project(body: InitRequest, root: Path = Depends(project_dir)):
             generate_gitman_yaml(sources=sources, output_path=cwd / "gitman.yaml")
             sync_odoo_conf_with_gitman(cwd / "config" / "odoo.conf", cwd / "gitman.yaml")
 
-        return {"ok": True, "project_name": project_name}
+        return {"ok": True, "project_name": project_name, "gitignore": gitignore}
 
     except Exception as e:
         # The traceback stays on the server: it carries absolute filesystem

@@ -36,6 +36,7 @@ fastapi_testclient = pytest.importorskip("fastapi.testclient")
 from rocketdoo import traefik_cli  # noqa: E402
 from rocketdoo.core import traefik as core_traefik  # noqa: E402
 from rocketdoo.gui.server import create_app  # noqa: E402
+from tests.conftest import ProjectClient  # noqa: E402
 from tests.test_templates import assert_snapshot  # noqa: E402
 
 # `_project_name()` falls back to `Path.cwd().name` without a `name:` key,
@@ -94,9 +95,8 @@ def _normalize_tmp(text: str, project_root: Path) -> str:
 
 
 def _gui_client():
-    """The app reads `Path.cwd()`, which `project_dir` has already moved."""
-    app = create_app()
-    return fastapi_testclient.TestClient(app, headers={"X-RKD-Token": app.state.rkd_token})
+    root = Path.cwd()
+    return ProjectClient(create_app(initial_dir=root), root)
 
 
 class TestTraefikOnGuards:
@@ -379,10 +379,10 @@ class TestGuiOnGuards:
         assert calls == []
 
     def test_refuses_without_a_compose_file(self, calls, project_dir):
-        client = _gui_client()
-        body = client.post("/api/traefik/on", json={"mode": "local", "domain": "demo.local"}).json()
+        client = ProjectClient(create_app(), project_dir, stub=False)
+        response = client.post("/api/traefik/on", json={"mode": "local", "domain": "demo.local"})
 
-        assert body["ok"] is False
+        assert response.status_code == 404
         assert calls == []
         assert not (project_dir / ".rkd").exists()
 
@@ -768,3 +768,51 @@ class TestLongpollingFollowsWorkers:
 
         assert deployer.slug == core_traefik.router_slug(deployer.project_name)
         assert "." not in deployer.slug
+
+
+class TestHostsGuide:
+    @pytest.fixture
+    def wsl(self, monkeypatch):
+        def set_wsl(value):
+            monkeypatch.setattr(core_traefik, "is_wsl", lambda: value)
+
+        return set_wsl
+
+    def test_a_project_without_config_gets_the_default_domain(self, tmp_path, wsl):
+        wsl(False)
+        guide = core_traefik.hosts_guide(tmp_path)
+        assert guide["domain"] == "myproject.local"
+        assert guide["line"] == "127.0.0.1  myproject.local"
+        assert guide["linux"] == 'echo "127.0.0.1  myproject.local" | sudo tee -a /etc/hosts'
+
+    def test_the_domain_comes_from_the_project_config(self, tmp_path, wsl):
+        wsl(False)
+        (tmp_path / ".rkd").mkdir()
+        (tmp_path / ".rkd" / "traefik.yaml").write_text("domain: demo.local\n")
+        assert core_traefik.hosts_guide(tmp_path)["domain"] == "demo.local"
+
+    def test_outside_wsl_there_are_no_windows_steps(self, tmp_path, wsl):
+        wsl(False)
+        guide = core_traefik.hosts_guide(tmp_path)
+        assert guide["wsl"] is False and guide["windows"] == "" and guide["windows_hosts"] == ""
+
+    def test_under_wsl_the_windows_command_is_given(self, tmp_path, wsl):
+        wsl(True)
+        guide = core_traefik.hosts_guide(tmp_path)
+        assert guide["wsl"] is True
+        assert guide["windows_hosts"] == r"C:\Windows\System32\drivers\etc\hosts"
+        assert guide["windows"] == (
+            r"Add-Content -Path 'C:\Windows\System32\drivers\etc\hosts' -Value '127.0.0.1  myproject.local'"
+        )
+
+    def test_the_cli_guide_prints_what_the_guide_says(self, traefik_project, wsl):
+        wsl(True)
+        output = CliRunner().invoke(traefik_cli.traefik_guide, []).output
+        guide = core_traefik.hosts_guide(traefik_project)
+        assert "WSL2 environment detected" in output
+        assert guide["linux"] in output and guide["windows_hosts"] in output
+
+    def test_the_status_endpoint_carries_the_guide(self, traefik_project, wsl):
+        wsl(False)
+        client = ProjectClient(create_app(initial_dir=traefik_project), traefik_project)
+        assert client.get("/api/traefik/status").json()["guide"] == core_traefik.hosts_guide(traefik_project)

@@ -20,7 +20,7 @@ from rocketdoo.core.models import InstanceConfig
 from rocketdoo.core.models.instance import NATIVE_ADDONS_PATH
 from rocketdoo.core.odoo_db import databases_result
 from rocketdoo.core.project_info import get_project_info, read_docker_compose
-from rocketdoo.core.ssh_manager import list_private_keys
+from rocketdoo.core.ssh_manager import env_ref_name, list_private_keys
 
 console = Console()
 
@@ -376,8 +376,11 @@ class InstanceConfigManager:
         else:
             console.print("[dim]Password will be requested at deploy time or read from the env var below.[/dim]")
             env_var = f"INSTANCE_{env.upper()}_PASSWORD"
-            password_ref = Prompt.ask("Password env variable name", default=env_var)
-            password_ref = f"${{{password_ref}}}"
+            while True:
+                password_ref = f"${{{Prompt.ask('Password env variable name', default=env_var)}}}"
+                if env_ref_name(password_ref):
+                    break
+                console.print("[red]Use letters, digits and underscores, not starting with a digit.[/red]")
 
         console.print("\n[bold]Odoo[/bold]")
         odoo_version = Prompt.ask("Odoo version", default=project.odoo_version or "17.0")

@@ -91,6 +91,8 @@ class TestEnvRefName:
             ("", None),
             ("${unclosed", None),
             ("unopened}", None),
+            ("${a}secret${b}", None),
+            ("${not a name}", None),
             (None, None),
         ],
     )
