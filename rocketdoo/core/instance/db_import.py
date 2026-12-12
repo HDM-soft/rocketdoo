@@ -52,14 +52,15 @@ def _result(fmt="", size=0, has_filestore=False, odoo_version="", error=""):
     }
 
 
-def _unsafe(name: str) -> bool:
+def unsafe_member(name: str) -> bool:
+    """True for an archive member name that could land outside the extraction root."""
     return name.startswith("/") or "\\" in name or bool(_DRIVE.match(name)) or ".." in name.split("/")
 
 
 def _inspect_zip(path: Path) -> dict:
     with zipfile.ZipFile(path) as zf:
         infos = zf.infolist()
-        bad = [i.filename for i in infos if _unsafe(i.filename)]
+        bad = [i.filename for i in infos if unsafe_member(i.filename)]
         if bad:
             return _result(error=f"unsafe path inside the archive: {bad[0]!r}")
         names = {i.filename for i in infos}

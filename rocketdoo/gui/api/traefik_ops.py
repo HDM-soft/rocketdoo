@@ -30,6 +30,7 @@ def traefik_status(root: Path = Depends(project_root)):
         "domain": result["domain"],
         "override_exists": result["override_exists"],
         "traefik_compose_exists": (root / "traefik" / "docker-compose.yml").exists(),
+        "guide": core_traefik.hosts_guide(root),
     }
 
 

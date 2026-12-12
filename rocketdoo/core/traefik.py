@@ -71,6 +71,32 @@ def load_config(project_root: Path | str | None = None) -> dict:
     return {}
 
 
+WINDOWS_HOSTS = r"C:\Windows\System32\drivers\etc\hosts"
+
+
+def is_wsl() -> bool:
+    """Whether this runs under WSL2, where the browser reads the Windows hosts file."""
+    try:
+        return "microsoft" in Path("/proc/version").read_text().lower()
+    except Exception:
+        return False
+
+
+def hosts_guide(project_root: Path | str | None = None) -> dict:
+    """What a user has to add to the hosts file to reach the project's local domain."""
+    domain = load_config(project_root).get("domain", "myproject.local")
+    wsl = is_wsl()
+    line = f"127.0.0.1  {domain}"
+    return {
+        "domain": domain,
+        "wsl": wsl,
+        "line": line,
+        "linux": f'echo "{line}" | sudo tee -a /etc/hosts',
+        "windows": f"Add-Content -Path '{WINDOWS_HOSTS}' -Value '{line}'" if wsl else "",
+        "windows_hosts": WINDOWS_HOSTS if wsl else "",
+    }
+
+
 def save_config(project_root: Path | str, config: dict) -> None:
     root = Path(project_root)
     p = root / CONFIG_FILE

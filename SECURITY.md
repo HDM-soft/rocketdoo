@@ -22,18 +22,18 @@ sí, ni para exponerse fuera de `127.0.0.1` sin una capa adicional (ver "Riesgos
 `rkd gui` levanta un servidor HTTP local (FastAPI + uvicorn, `127.0.0.1:8070` por defecto) con
 una API que:
 
-- **Toca el filesystem**: `POST /api/workspace/navigate` cambia el directorio de trabajo de
-  todo el proceso servidor; `POST /api/workspace/mkdir` crea directorios; `POST
+- **Toca el filesystem**: `POST /api/workspace/mkdir` crea directorios (con `base_dir` absoluto) y
+  `POST /api/workspace/extract` extrae un ZIP compartido en una carpeta nueva (valida cada miembro:
+  sin rutas absolutas, `..`, `\` ni unidad); `POST
   /api/workspace/discover` y `POST /api/workspace/browse` listan el filesystem recursivamente
   buscando proyectos Rocketdoo; `POST /api/setup/scaffold` y `POST /api/setup/init` escriben
   `Dockerfile`, `docker-compose.yaml`, `config/odoo.conf` (con `admin_passwd` en claro) y copian
   una clave SSH privada al contexto de build.
-- **Ejecuta comandos**: `docker_ops.py` corre `docker compose {up,down,restart,stop,build}` y
+- **Ejecuta comandos**: `docker_ops.py` corre `docker compose {up,down,restart,stop}` y
   `docker logs` sobre el proyecto activo; los WebSocket `/ws/docker/{action}` y
-  `/ws/odoo/update` hacen lo mismo en vivo; `POST /api/instances/deploy` dispara un deploy
-  completo a un VPS (build remoto, `docker compose up -d`, o instalación nativa vía
-  apt/systemd) usando las credenciales de `.rkd/instance.yaml`; `POST /api/deploy/run` dispara
-  un deploy de módulos vía `VPSDeployer`; `pack_ops.py` ejecuta `rkd pack`/`rkd unpack` (dump de
+  `/ws/odoo/update` hacen lo mismo en vivo; los WebSocket `/ws/instance/deploy` y `/ws/deploy/run` disparan un deploy
+  completo a un VPS o de módulos corriendo la CLI con las credenciales de `.rkd/instance.yaml` y
+  `.rkd/deploy.yaml` (los `POST` REST equivalentes se retiraron); `pack_ops.py` ejecuta `rkd pack`/`rkd unpack` (dump de
   base de datos y filestore).
 
 **El proyecto sobre el que opera cada request (parámetro `project`).** Los endpoints por
@@ -41,15 +41,17 @@ proyecto aceptan `?project=<ruta absoluta>`. La barrera es la **membresía en un
 validación de forma: la ruta se resuelve (`resolve(strict=True)`: sigue symlinks, elimina `..`) y
 tiene que estar en `app.state.projects`, que sólo contiene rutas que el propio servidor vio (el
 directorio de arranque si es un proyecto, lo que devolvió `discover`, lo creado por `mkdir`, lo
-aceptado por `navigate`) y, salvo `setup/scaffold` y `setup/init`, debe ser un proyecto rkd. Una ruta
+extraído por `extract`) y, salvo `setup/scaffold` y `setup/init`, debe ser un proyecto rkd. Una ruta
 relativa, inexistente, no registrada o que resuelve fuera del registro da 404 / `[error] unknown
 project` sin ejecutar nada. **Límite:** el registro no es una barrera fuerte contra quien tiene el
 token: `discover` acepta cualquier `base_dir` y registra cualquier directorio que parezca un proyecto
 rkd, así que con el token se puede registrar uno y operar sobre él. Lo que evita es que el navegador
 (o un enlace armado) opere sobre rutas arbitrarias que no sean proyectos, o que `..` o un symlink
-apunten a otro lado. `navigate` y `mkdir` registran directorios arbitrarios, y sobre ellos `setup/scaffold` y `setup/init` escriben: es la misma capacidad que ya existía antes del parámetro `project`, protegida por el token. El token sigue siendo la barrera real. Los deploys por WebSocket
+apunten a otro lado. `mkdir` y `extract` registran directorios nuevos y `discover` cualquier directorio que parezca un proyecto, es decir, directorios arbitrarios, y sobre ellos `setup/scaffold` y `setup/init` escriben: es la misma capacidad que ya existía antes del parámetro `project`, protegida por el token. El token sigue siendo la barrera real. Los deploys por WebSocket
 (`/ws/instance/deploy`, `/ws/deploy/run`) validan entorno, target y módulos por membresía contra los
 archivos del propio proyecto y corren la CLI sin shell y sin terminal.
+
+`GET /api/instances` devuelve los campos del formulario de entorno pero nunca `admin_passwd` ni un password literal: de la autenticación por password sólo viaja el nombre de la variable de entorno (`password_ref`). "Bajar y borrar volúmenes" (`down -v`, `/ws/docker/down-volumes`) destruye la base y el filestore, y la interfaz exige escribir el nombre del proyecto antes de lanzarlo. `/api/ci*` y `/ws/instance/traefik` corren la CLI como subproceso, sin shell y sin terminal; `ci prepare` desde la GUI escribe `odoo.conf` con el `admin_passwd` por defecto si falta, y los errores de validación de entornos no repiten los valores enviados.
 
 Cualquier proceso capaz de hablar con `127.0.0.1:8070` — no solo un navegador — puede invocar
 todo esto. CORS es una política que **solo respetan los navegadores**; un script local

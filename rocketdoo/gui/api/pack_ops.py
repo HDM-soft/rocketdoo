@@ -37,6 +37,8 @@ def unpack_info(root: Path = Depends(project_root)):
         "meta": info["meta"],
         "ssh_keys": info["ssh_keys"],
         "project": info["project"],
+        "port_conflicts": info["port_conflicts"],
+        "suggested_ports": info["suggested_ports"],
         # Plain existence, like /status reports it: the SPA gates the unpack
         # button on that endpoint's flag, and two answers to the same
         # question under the same key is a trap. `meta` already comes back
@@ -67,6 +69,8 @@ class PackRequest(BaseModel):
 class UnpackRequest(BaseModel):
     ssh_key: Optional[str] = None
     use_ssh: bool = False
+    restore: bool = True
+    build: bool = False
 
 
 @router.post("/pack")
@@ -178,6 +182,8 @@ def unpack(body: UnpackRequest = UnpackRequest(), root: Path = Depends(project_r
             # validator rejects stopped restoring at all.
             project_name=(info["project"]["suggested_name"] if info["project"]["conflict"] else None),
             ssh_key=body.ssh_key if body.use_ssh else None,
+            restore=body.restore,
+            build=body.build,
             on_progress=_collect,
         )
     except core_unpack.UnpackError as exc:

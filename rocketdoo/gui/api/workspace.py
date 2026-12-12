@@ -3,7 +3,6 @@ GUI API — Workspace management.
 Discover Rocketdoo projects on the host, navigate between them, and create new ones.
 """
 
-import os
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -13,6 +12,7 @@ from starlette.requests import HTTPConnection
 
 from rocketdoo.core.project_info import project_exists
 from rocketdoo.core.status import project_summary
+from rocketdoo.core.unpack import UnpackError, extract
 
 router = APIRouter()
 
@@ -45,12 +45,9 @@ def resolve_project(state, raw: str, *, require_project: bool = True) -> Path | 
 
     Membership in the registry is the barrier: the path is resolved first
     (symlinks followed, `..` gone) and only a path the server itself has seen
-    is accepted. An empty value is the transitional fallback to the process
-    cwd, which Stage 2 removes together with `navigate`.
+    is accepted. An empty value names nothing.
     """
-    if not raw:
-        return Path.cwd()
-    if not Path(raw).is_absolute():
+    if not raw or not Path(raw).is_absolute():
         return None
     try:
         resolved = Path(raw).resolve(strict=True)
@@ -83,48 +80,60 @@ def project_dir(conn: HTTPConnection, project: str = "") -> Path:
 
 @router.get("")
 def get_workspace(request: Request):
-    cwd = Path.cwd()
     return {
         "initial_project": request.app.state.initial_project,
-        "path": str(cwd),
-        "name": cwd.name,
         "home": str(Path.home()),
         "default_scan": str(_default_scan_dir()),
-        "is_rkd_project": _is_rkd_project(cwd),
     }
 
 
-class NavigateRequest(BaseModel):
-    path: str
+def _invalid_name(name: str) -> bool:
+    return not name or name in (".", "..") or any(c in name for c in "/\\\0")
 
 
-@router.post("/navigate")
-def navigate(body: NavigateRequest, request: Request):
+class ExtractRequest(BaseModel):
+    zip_path: str
+    base_dir: str
+    name: str = ""
+
+
+@router.post("/extract")
+def extract_shared(body: ExtractRequest, request: Request):
+    """Extract a shared environment ZIP into a new project directory and register it."""
+    if "\0" in body.zip_path or "\0" in body.base_dir:
+        return {"ok": False, "error": "Paths cannot contain NUL characters"}
+    zip_path, base = Path(body.zip_path), Path(body.base_dir)
+    if not zip_path.is_absolute() or not zip_path.is_file():
+        return {"ok": False, "error": f"ZIP file not found: {body.zip_path}"}
+    if not base.is_absolute() or not base.is_dir():
+        return {"ok": False, "error": f"Not an existing directory: {body.base_dir}"}
+    name = (body.name.strip() or zip_path.stem).replace(" ", "-")
+    if _invalid_name(name):
+        return {"ok": False, "error": f"Invalid project name: {name}"}
     try:
-        path = Path(body.path).expanduser().resolve()
-        if not path.exists():
-            return {"ok": False, "error": f"Path does not exist: {body.path}"}
-        if not path.is_dir():
-            return {"ok": False, "error": f"Not a directory: {body.path}"}
-        os.chdir(path)
-        register(request.app.state, path)
-        return {"ok": True, "path": str(path), "name": path.name}
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
+        dest = extract(zip_path, base.resolve() / name)
+    except UnpackError as exc:
+        return {"ok": False, "error": f"{exc} {exc.hint}".strip()}
+    if not project_exists(dest):
+        return {"ok": False, "error": f"{dest} was extracted but is not a Rocketdoo project, so it was not opened."}
+    register(request.app.state, dest)
+    return {"ok": True, "path": str(dest), "name": name}
 
 
 class MkdirRequest(BaseModel):
     name: str
-    base_dir: str = ""
+    base_dir: str
 
 
 @router.post("/mkdir")
 def mkdir_project(body: MkdirRequest, request: Request):
     try:
-        base = Path(body.base_dir).expanduser().resolve() if body.base_dir else Path.cwd()
+        if "\0" in body.base_dir or not Path(body.base_dir).is_absolute():
+            return {"ok": False, "error": f"Base directory must be an absolute path: {body.base_dir!r}"}
+        base = Path(body.base_dir).resolve()
         name = body.name.strip().replace(" ", "-")
-        if not name:
-            return {"ok": False, "error": "Name cannot be empty"}
+        if _invalid_name(name):
+            return {"ok": False, "error": f"Invalid project name: {name!r}"}
         new_path = base / name
         if new_path.exists():
             return {"ok": False, "error": f"'{name}' already exists in {base}"}
@@ -135,7 +144,7 @@ def mkdir_project(body: MkdirRequest, request: Request):
         return {"ok": False, "error": str(e)}
 
 
-def _card(path: Path, future, current: str) -> dict:
+def _card(path: Path, future, initial: str) -> dict:
     summary: dict = {"containers": 0, "running": 0}
     error = ""
     if not future.done() or future.cancelled():
@@ -148,7 +157,7 @@ def _card(path: Path, future, current: str) -> dict:
         **summary,
         "path": str(path),
         "name": path.name,
-        "is_current": str(path.resolve()) == current,
+        "is_current": str(path.resolve()) == initial,
         "summary_error": error,
     }
 
@@ -207,8 +216,8 @@ def discover_projects(body: DiscoverRequest, request: Request):
     wait(futures.values(), timeout=_DISCOVER_DEADLINE)
     executor.shutdown(wait=False, cancel_futures=True)
 
-    current = str(Path.cwd().resolve())
-    projects = [_card(path, future, current) for path, future in futures.items()]
+    initial = request.app.state.initial_project
+    projects = [_card(path, future, initial) for path, future in futures.items()]
     projects.sort(key=lambda p: p["name"].lower())
     return {"projects": projects, "base_dir": str(base), "total": len(projects)}
 

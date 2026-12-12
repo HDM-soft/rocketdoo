@@ -1,8 +1,10 @@
 from fastapi import APIRouter
 
+from .ci import router as ci_router
 from .deploy_ops import router as deploy_router
 from .docker_ops import router as docker_router
 from .gitman import router as gitman_router
+from .help import router as help_router
 from .instances import router as instances_router
 from .mail import router as mail_router
 from .modules import router as modules_router
@@ -26,3 +28,5 @@ router.include_router(instances_router, prefix="/instances", tags=["instances"])
 router.include_router(setup_router, prefix="/setup", tags=["setup"])
 router.include_router(deploy_router, prefix="/deploy", tags=["deploy"])
 router.include_router(pack_router, prefix="/pack", tags=["pack"])
+router.include_router(ci_router, prefix="/ci", tags=["ci"])
+router.include_router(help_router, prefix="/help", tags=["help"])

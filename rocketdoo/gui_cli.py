@@ -1,5 +1,6 @@
 import socket
 import sys
+from pathlib import Path
 
 import click
 from rich import box
@@ -32,7 +33,7 @@ def _port_unavailable(host: str, port: int) -> bool:
 # rendered through WSLg, not the user's Windows browser, so opening one is
 # more surprising than helpful. The URL is printed to copy instead.
 @click.option("--open/--no-open", "auto_open", default=False, show_default=True, help="Open the browser automatically")
-@click.option("--cwd", default=None, type=click.Path(exists=True), help="Project directory (default: current dir)")
+@click.option("--cwd", default=None, type=click.Path(exists=True), help="Project to open first (default: current dir)")
 def gui_command(port, host, auto_open, cwd):
     """Launch the Rocketdoo web GUI.
 
@@ -41,12 +42,9 @@ def gui_command(port, host, auto_open, cwd):
       rkd gui                        # Start on default port 8070
       rkd gui --open                 # Also open a browser on this machine
       rkd gui --port 9090            # Custom port
-      rkd gui --cwd /path/to/project # Specify project directory
+      rkd gui --cwd /path/to/project # Project to open first
     """
     import os
-
-    if cwd:
-        os.chdir(cwd)
 
     import uvicorn
 
@@ -74,7 +72,7 @@ def gui_command(port, host, auto_open, cwd):
 
     # Built after the check so the panel never shows a token for a server
     # that will not come up.
-    app = create_app(host=host, port=port)
+    app = create_app(host=host, port=port, initial_dir=Path(cwd or os.getcwd()))
     url = f"http://{host}:{port}/?token={app.state.rkd_token}"
     browser_note = "opening automatically" if auto_open else "not opened (--open to launch one here)"
 

@@ -18,6 +18,7 @@ from rocketdoo.core.odoo_db import (
     databases_result,
     disable_mailpit_server,
     enable_mailpit_server,
+    mail_servers,
 )
 from rocketdoo.core.odoo_db import (
     MAILPIT_SMTP_PORT as _MAILPIT_SMTP_PORT,
@@ -390,6 +391,33 @@ def _outranks_mailpit(server: dict) -> bool:
 def _other_active_servers(servers: list[dict]) -> list[dict]:
     """Active servers other than the Rocketdoo one, for the 'Other active' row."""
     return [s for s in servers if s["active"] and not _is_mailpit_server(s)]
+
+
+def mail_server_report(project_root: Path | str | None = None, db: str | None = None) -> dict:
+    """The state of the Rocketdoo ir.mail_server and of the ones that may compete with it.
+
+    `{"db", "db_error", "mail_server", "other_servers", "outranking"}`: the
+    database the answer is about (or None and why), whether the Rocketdoo row
+    is `active`, `archived` or `missing`, the other active servers and the
+    names of those that may win on sequence. Never raises, like `rkd mail status`.
+    """
+    compose_data = read_docker_compose(project_root) or {}
+    report = {"db": None, "db_error": "", "mail_server": None, "other_servers": [], "outranking": []}
+    target, error = _resolve_db(db, compose_data)
+    if not target:
+        return {**report, "db_error": error}
+    report["db"] = target
+    servers, error = mail_servers(target, compose_data)
+    if error:
+        return {**report, "db_error": error}
+    mine = [s for s in servers if _is_mailpit_server(s)]
+    others = _other_active_servers(servers)
+    return {
+        **report,
+        "mail_server": "active" if any(s["active"] for s in mine) else "archived" if mine else "missing",
+        "other_servers": [{"name": s["name"], "sequence": s["sequence"]} for s in others],
+        "outranking": [s["name"] for s in others if _outranks_mailpit(s)],
+    }
 
 
 # ─── action functions ────────────────────────────────────────────────────────

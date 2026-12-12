@@ -4,7 +4,7 @@ from pathlib import Path
 
 import yaml
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from rocketdoo.core.instance.config_manager import InstanceConfigManager
 from rocketdoo.core.models import InstanceConfig
@@ -84,6 +84,30 @@ def build_deploy_command(root: Path, env: str, dry_run: bool) -> tuple[list[str]
     return [*CLI_COMMAND, "instance", "deploy", "--env", env, *(["--dry-run"] if dry_run else []), "--yes"], ""
 
 
+def build_traefik_command(root: Path, env: str) -> tuple[list[str] | None, str]:
+    """Build the argv that runs `rkd instance traefik` for the GUI.
+
+    Refused here what the CLI would refuse or prompt for: a native deploy has
+    no proxy, the command needs the environment's `traefik_email` (the GUI
+    passes no `--email`), and a password that is not exported would make it ask.
+    """
+    try:
+        environments = InstanceConfigManager(root).load().get("environments", {})
+    except Exception:
+        return None, "instance.yaml not found or unreadable"
+    if env not in _ENVIRONMENTS or env not in environments:
+        return None, f"unknown environment: {env}"
+    config = environments[env]
+    if config.get("type") == "native":
+        return None, f"{env} is a native deploy: it has no reverse proxy (#211)"
+    if not config.get("traefik_email"):
+        return None, f"{env} has no traefik_email; set it in the environment form"
+    error = _password_error(env, config.get("vps") or {})
+    if error:
+        return None, error
+    return [*CLI_COMMAND, "instance", "traefik", "--env", env], ""
+
+
 def build_import_command(root: Path, env: str, from_env: str, file: str, dry_run: bool) -> tuple[list[str] | None, str]:
     """Build the argv that runs `rkd instance import-db` for the GUI.
 
@@ -140,6 +164,19 @@ def list_instances(root: Path = Depends(project_root)):
                 "user": env.vps.user,
                 "port": env.vps.port,
                 "seed_database": env.seed_database,
+                "auth_method": env.vps.auth_method,
+                "ssh_key": env.vps.ssh_key,
+                "password_ref": env.vps.password if env_ref_name(env.vps.password) else "",
+                "email": env.traefik_email,
+                "odoo_tag": env.odoo_tag,
+                "db_user": env.db_user,
+                "db_name": env.db_name,
+                "db_version": env.db_version,
+                "pg_profile": env.pg_profile,
+                "use_enterprise": env.use_enterprise,
+                "use_gitman": env.use_gitman,
+                "gitman_config": env.gitman_config,
+                "proxy_mode": env.proxy_mode,
                 "deployable": env.is_deployable,
                 "missing": env.missing_fields(),
             }
@@ -197,14 +234,6 @@ def init_instances(body: InstanceInitRequest, root: Path = Depends(project_root)
             merge_environments,
         )
         from rocketdoo.core.instance.secrets_store import random_password
-        from rocketdoo.core.project_info import project_exists
-
-        # Same guard as `rkd instance init` (#246), and this endpoint writes
-        # more than a config: without an admin_passwd in the form it
-        # generates one, so an empty directory ended up holding a credential
-        # that no .gitignore covers.
-        if not project_exists(root):
-            return {"ok": False, "error": f"No Rocketdoo project in {root}. Open a project first."}
 
         manager = InstanceConfigManager(root)
         existing = manager.load() if manager.exists() else {}
@@ -237,7 +266,14 @@ def init_instances(body: InstanceInitRequest, root: Path = Depends(project_root)
             "incomplete": {name: env.missing_fields() for name, env in config.environments.items() if not env.is_deployable},
         }
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": _error_text(e)}
+
+
+def _error_text(error: Exception) -> str:
+    """The reason for a failure; a validation error never repeats the submitted values."""
+    if isinstance(error, ValidationError):
+        return "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in error.errors())
+    return str(error)
 
 
 class EnvPatch(BaseModel):
@@ -293,11 +329,8 @@ def patch_instance(env: str, body: EnvPatch, root: Path = Depends(project_root))
         invalid_remote_path,
         merge_environments,
     )
-    from rocketdoo.core.project_info import project_exists
 
     try:
-        if not project_exists(root):
-            return {"ok": False, "error": f"No Rocketdoo project in {root}. Open a project first."}
         changes = {_PATCH_ALIASES.get(k, k): v for k, v in body.model_dump(exclude_unset=True).items()}
         if not changes:
             return {"ok": False, "error": "Nothing to change."}
@@ -332,7 +365,7 @@ def patch_instance(env: str, body: EnvPatch, root: Path = Depends(project_root))
         manager.save(merge_environments(existing, config.to_yaml_dict()["environments"]))
         return {"ok": True, "env": env, "changed": sorted({*changes, *stale}), "incomplete": updated.missing_fields()}
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": _error_text(e)}
 
 
 class SeedRequest(BaseModel):
@@ -360,43 +393,4 @@ def set_seed_database(body: SeedRequest, root: Path = Depends(project_root)):
         manager.save(config)
         return {"ok": True, "env": body.env, "seed_database": body.seed_database}
     except Exception as e:
-        return {"ok": False, "error": str(e)}
-
-
-class DeployRequest(BaseModel):
-    env: str
-    dry_run: bool = False
-
-
-@router.post("/deploy")
-def deploy_instance(body: DeployRequest, root: Path = Depends(project_root)):
-    result = {"ok": False, "dry_run": body.dry_run, "env": body.env}
-    try:
-        from rocketdoo.core.instance.config_manager import InstanceConfigManager
-
-        project_path = root
-        manager = InstanceConfigManager(project_path)
-        if not manager.exists():
-            return {**result, "error": "No instance.yaml found. Run rkd instance init first."}
-        env_cfg = manager.get_env(body.env)
-        if not env_cfg:
-            return {**result, "error": f"Environment '{body.env}' is not configured in instance.yaml."}
-        error = _password_error(body.env, env_cfg.get("vps") or {})
-        if error:
-            return {**result, "error": error}
-        if env_cfg.get("type", "docker") == "docker":
-            from rocketdoo.core.instance.deployer_docker import DockerInstanceDeployer
-
-            deployer = DockerInstanceDeployer(body.env, env_cfg, project_path)
-        else:
-            from rocketdoo.core.instance.deployer_native import NativeInstanceDeployer
-
-            deployer = NativeInstanceDeployer(body.env, env_cfg, project_path)
-        ok = deployer.deploy(dry_run=body.dry_run)
-        blocking = [c for c in deployer.checks if c["level"] == "block" and not c["ok"]]
-        result.update(ok=ok, checks=deployer.checks)
-        if not ok and blocking:
-            result["error"] = "; ".join(f"{c['name']}: {c['detail']}" for c in blocking)
-        return result
-    except Exception as e:
-        return {**result, "error": str(e)}
+        return {"ok": False, "error": _error_text(e)}
