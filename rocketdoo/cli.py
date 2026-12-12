@@ -16,7 +16,7 @@ from rocketdoo.core.gitignore_manager import missing_entries
 from rocketdoo.core.models.profiles import ProfileCatalog, get_golden_path
 from rocketdoo.deploy_cli import deploy, deploy_config, deploy_init, deploy_run, list_modules, validate_modules
 from rocketdoo.docker_cli import build, docker, down, logs, pause, restart, status, stop, up
-from rocketdoo.easter_egg import launch_command, snoopy_command
+from rocketdoo.easter_egg import amazing_grace_command, launch_command, server_down_command, snoopy_command
 from rocketdoo.gui_cli import gui_command
 from rocketdoo.instance_cli import instance
 from rocketdoo.mail_cli import mail
@@ -711,6 +711,8 @@ main.add_command(gui_command, name="gui")
 
 main.add_command(launch_command, name="launch")
 main.add_command(snoopy_command, name="snoopy")
+main.add_command(server_down_command, name="server-down")
+main.add_command(amazing_grace_command, name="amazing-grace")
 
 # ============================================================
 # 🤖 Register CI/CD command
