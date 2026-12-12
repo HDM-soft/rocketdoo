@@ -51,6 +51,8 @@ apunten a otro lado. `mkdir` y `extract` registran directorios nuevos y `discove
 (`/ws/instance/deploy`, `/ws/deploy/run`) validan entorno, target y módulos por membresía contra los
 archivos del propio proyecto y corren la CLI sin shell y sin terminal.
 
+`GET /api/instances` devuelve los campos del formulario de entorno pero nunca `admin_passwd` ni un password literal: de la autenticación por password sólo viaja el nombre de la variable de entorno (`password_ref`). "Bajar y borrar volúmenes" (`down -v`, `/ws/docker/down-volumes`) destruye la base y el filestore, y la interfaz exige escribir el nombre del proyecto antes de lanzarlo. `/api/ci*` y `/ws/instance/traefik` corren la CLI como subproceso, sin shell y sin terminal; `ci prepare` desde la GUI escribe `odoo.conf` con el `admin_passwd` por defecto si falta, y los errores de validación de entornos no repiten los valores enviados.
+
 Cualquier proceso capaz de hablar con `127.0.0.1:8070` — no solo un navegador — puede invocar
 todo esto. CORS es una política que **solo respetan los navegadores**; un script local
 (`curl`, `python-requests`) no la ve.

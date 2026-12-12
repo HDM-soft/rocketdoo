@@ -15,7 +15,7 @@ from starlette.routing import get_route_path
 from rocketdoo import __version__
 from rocketdoo.core.project_info import project_exists
 from rocketdoo.gui.api.deploy_ops import build_deploy_run_command
-from rocketdoo.gui.api.instances import build_deploy_command, build_import_command
+from rocketdoo.gui.api.instances import build_deploy_command, build_import_command, build_traefik_command
 from rocketdoo.gui.api.workspace import resolve_project
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -232,6 +232,7 @@ def create_app(
         "build": ["docker", "compose", "build"],
         "rebuild": ["docker", "compose", "up", "-d", "--build"],
         "down": ["docker", "compose", "down"],
+        "down-volumes": ["docker", "compose", "down", "-v"],
         "restart": ["docker", "compose", "restart"],
         "stop": ["docker", "compose", "stop"],
         "pull": ["docker", "compose", "pull"],
@@ -322,7 +323,7 @@ def create_app(
         dry_run: bool = False,
     ):
         await websocket.accept()
-        if action not in ("import-db", "deploy"):
+        if action not in ("import-db", "deploy", "traefik"):
             await _refuse(websocket, f"Unknown action: {action}")
             return
         root = _project(project)
@@ -331,6 +332,8 @@ def create_app(
             return
         if action == "import-db":
             cmd, error = await run_in_threadpool(build_import_command, root, env, from_env, file, dry_run)
+        elif action == "traefik":
+            cmd, error = await run_in_threadpool(build_traefik_command, root, env)
         else:
             cmd, error = await run_in_threadpool(build_deploy_command, root, env, dry_run)
         if error:

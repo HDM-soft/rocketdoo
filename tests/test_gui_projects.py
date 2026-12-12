@@ -551,6 +551,23 @@ class TestDockerWebSocket:
         assert any(line.startswith("[rkd] addons_path updated") for line in lines)
         assert f"{CONTAINER_ADDONS_ROOT}/oca" in conf.read_text()
 
+    def test_down_with_volumes_runs_exactly_that_and_does_not_sync_the_addons_path(self, two_projects, monkeypatch):
+        from rocketdoo.core.addons_path import CONTAINER_ADDONS_ROOT
+
+        conf = two_projects.b / "config" / "odoo.conf"
+        conf.parent.mkdir()
+        conf.write_text(f"[options]\naddons_path = {CONTAINER_ADDONS_ROOT}\n")
+        nested = two_projects.b / "addons" / "oca" / "mod"
+        nested.mkdir(parents=True)
+        (nested / "__manifest__.py").write_text("{'name': 'M'}\n")
+        before = conf.read_text()
+        seen = []
+        monkeypatch.setattr("rocketdoo.gui.server._stream_process", _fake_stream(seen))
+        with two_projects.client.websocket_connect(f"/ws/docker/down-volumes?project={two_projects.b}") as ws:
+            assert _drain(ws) == ["\x00exit:0"]
+        assert seen[0]["cmd"] == ["docker", "compose", "down", "-v"] and seen[0]["cwd"] == two_projects.b
+        assert conf.read_text() == before
+
     def test_an_unknown_project_is_refused_without_launching(self, two_projects, monkeypatch):
         seen = []
         monkeypatch.setattr("rocketdoo.gui.server._stream_process", _fake_stream(seen))
@@ -1088,6 +1105,7 @@ def test_every_project_route_refuses_a_request_without_a_project(two_projects):
         "/api/setup/profiles",
         "/api/setup/port/check",
         "/api/setup/port/suggest",
+        "/api/help/commands",
     }
     checked = 0
     for path, operations in two_projects.client.app.openapi()["paths"].items():
@@ -1152,3 +1170,332 @@ class TestWorkspaceNames:
         body = client.post("/api/workspace/extract", json={"zip_path": str(zip_path), "base_dir": str(base)}).json()
         assert body["ok"] is False
         assert str((base / "env").resolve()) not in app.state.projects
+
+
+class TestDeployHistory:
+    def write(self, root, *entries):
+        import json
+
+        from rocketdoo.core import history
+
+        for entry in entries:
+            history.append_line(root / history.HISTORY_FILE, json.dumps(entry) + "\n")
+
+    def get(self, two_projects, project=None, **params):
+        return two_projects.client.get("/api/deploy/history", params={"project": str(project or two_projects.b), **params})
+
+    def test_entries_come_back_most_recent_first_from_the_requested_project(self, two_projects):
+        self.write(two_projects.b, {"target": "prod", "kind": "modules"}, {"target": "stage", "kind": "instance"})
+        self.write(two_projects.a, {"target": "only-a"})
+        entries = self.get(two_projects).json()["entries"]
+        assert [e["target"] for e in entries] == ["stage", "prod"]
+
+    def test_limit_one_returns_the_latest_and_zero_returns_all(self, two_projects):
+        self.write(two_projects.b, *({"target": f"t{i}"} for i in range(25)))
+        assert len(self.get(two_projects).json()["entries"]) == 20
+        assert [e["target"] for e in self.get(two_projects, limit=1).json()["entries"]] == ["t24"]
+        assert len(self.get(two_projects, limit=0).json()["entries"]) == 25
+
+    def test_target_filters(self, two_projects):
+        self.write(two_projects.b, {"target": "prod"}, {"target": "stage"}, {"target": "prod"})
+        assert len(self.get(two_projects, target="prod").json()["entries"]) == 2
+
+    def test_no_file_is_an_empty_list(self, two_projects):
+        assert self.get(two_projects).json() == {"entries": []}
+
+    def test_an_unknown_project_is_a_404(self, two_projects):
+        assert self.get(two_projects, project="/no/registrado").status_code == 404
+
+    def test_a_negative_limit_is_a_422(self, two_projects):
+        assert self.get(two_projects, limit=-1).status_code == 422
+
+
+class TestInstanceCredentials:
+    def test_a_validation_error_never_repeats_what_was_typed(self, two_projects):
+        env = {"host": "h", "user": "u", "auth_method": "ssh_key", "password_ref": "s3cr3t-literal"}
+        r = two_projects.client.post(
+            "/api/instances/init", params={"project": str(two_projects.b)}, json={"environments": {"prod": env}}
+        ).json()
+        assert r["ok"] is False and "s3cr3t-literal" not in r["error"] and "password" in r["error"]
+
+    def test_only_the_chosen_credential_is_accepted(self, two_projects):
+        env = {"host": "h", "user": "u", "auth_method": "password", "password_ref": "${P}", "ssh_key": ""}
+        r = two_projects.client.post(
+            "/api/instances/init", params={"project": str(two_projects.b)}, json={"environments": {"prod": env}}
+        ).json()
+        assert r["ok"] is True
+
+
+class TestInstanceListFields:
+    def listed(self, two_projects):
+        response = two_projects.client.get("/api/instances", params={"project": str(two_projects.b)})
+        return response, response.json()["instances"]
+
+    def write(self, root, vps, **extra):
+        import yaml
+
+        (root / ".rkd").mkdir(exist_ok=True)
+        env = {"type": "docker", "vps": vps, "odoo_version": "18.0", "traefik_email": "a@b.c", **extra}
+        (root / ".rkd" / "instance.yaml").write_text(yaml.safe_dump({"environments": {"prod": env}}))
+
+    def test_the_form_fields_are_listed(self, two_projects):
+        self.write(
+            two_projects.b, {"host": "h", "ssh_key": "~/.ssh/k"}, use_gitman=True, gitman_config="g.yaml", pg_profile="medium"
+        )
+        _, items = self.listed(two_projects)
+        item = items[0]
+        assert item["auth_method"] == "ssh_key" and item["ssh_key"] == "~/.ssh/k"
+        assert item["email"] == "a@b.c" and item["odoo_tag"] == "18.0" and item["db_name"] == "odoo_prod"
+        assert item["pg_profile"] == "medium" and item["use_gitman"] is True and item["gitman_config"] == "g.yaml"
+        assert item["password_ref"] == ""
+
+    def test_no_literal_password_and_no_admin_passwd_is_ever_returned(self, two_projects):
+        self.write(
+            two_projects.b,
+            {"host": "h", "auth_method": "password", "password": "literal-secret"},
+            admin_passwd="master-secret",
+        )
+        response, items = self.listed(two_projects)
+        assert "literal-secret" not in response.text and "master-secret" not in response.text
+        assert items[0]["password_ref"] == "" and "admin_passwd" not in items[0]
+
+    def test_an_environment_reference_is_returned_as_is(self, two_projects):
+        self.write(two_projects.b, {"host": "h", "auth_method": "password", "password": "${X}"})
+        assert self.listed(two_projects)[1][0]["password_ref"] == "${X}"
+
+
+def write_env(root: Path, env: str = "stage", *, vps: dict | None = None, **fields) -> None:
+    import yaml
+
+    vps = vps or {"host": "h", "user": "u", "ssh_key": "~/.ssh/k"}
+    (root / ".rkd").mkdir(exist_ok=True)
+    (root / ".rkd" / "instance.yaml").write_text(
+        yaml.safe_dump({"environments": {env: {"type": "docker", "vps": vps, "odoo_version": "18.0", **fields}}})
+    )
+
+
+class TestBuildTraefikCommand:
+    def build(self, root, env="stage"):
+        from rocketdoo.gui.api.instances import build_traefik_command
+
+        return build_traefik_command(root, env)
+
+    def test_the_argv_is_exact(self, tmp_path):
+        import sys
+
+        write_env(tmp_path, traefik_email="a@b.c")
+        assert self.build(tmp_path) == (
+            [sys.executable, "-c", "from rocketdoo.cli import main; main()", "instance", "traefik", "--env", "stage"],
+            "",
+        )
+
+    @pytest.mark.parametrize("env", ["dev", "", "--env"])
+    def test_an_invalid_environment_is_refused(self, tmp_path, env):
+        write_env(tmp_path, traefik_email="a@b.c")
+        cmd, error = self.build(tmp_path, env)
+        assert cmd is None and error
+
+    def test_an_environment_missing_from_the_file_is_refused(self, tmp_path):
+        write_env(tmp_path, traefik_email="a@b.c")
+        assert self.build(tmp_path, "prod")[0] is None
+
+    def test_a_native_deploy_is_refused(self, tmp_path):
+        write_env(tmp_path, type="native", traefik_email="a@b.c")
+        cmd, error = self.build(tmp_path)
+        assert cmd is None and "native" in error
+
+    def test_a_missing_email_is_refused(self, tmp_path):
+        cmd, error = (write_env(tmp_path), self.build(tmp_path))[1]
+        assert cmd is None and "traefik_email" in error
+
+    def test_a_password_variable_that_is_not_exported_is_refused(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("INSTANCE_STAGE_PASSWORD", raising=False)
+        write_env(
+            tmp_path,
+            vps={"host": "h", "auth_method": "password", "password": "${INSTANCE_STAGE_PASSWORD}"},
+            traefik_email="a@b.c",
+        )
+        cmd, error = self.build(tmp_path)
+        assert cmd is None and "INSTANCE_STAGE_PASSWORD" in error
+
+    def test_a_missing_instance_yaml_is_refused(self, tmp_path):
+        assert self.build(tmp_path)[0] is None
+
+
+class TestTraefikWebSocket:
+    def test_it_streams_the_cli_in_the_requested_project(self, two_projects, monkeypatch):
+        write_env(two_projects.b, traefik_email="a@b.c")
+        seen = []
+        monkeypatch.setattr("rocketdoo.gui.server._stream_process", _fake_stream(seen))
+        with two_projects.client.websocket_connect(f"/ws/instance/traefik?project={two_projects.b}&env=stage") as ws:
+            assert _drain(ws) == ["\x00exit:0"]
+        assert seen[0]["cwd"] == two_projects.b
+        assert seen[0]["cmd"][-4:] == ["instance", "traefik", "--env", "stage"]
+        assert seen[0]["timeout"] is None and seen[0]["detach"] is True
+
+    def test_a_refused_environment_launches_nothing(self, two_projects, monkeypatch):
+        write_env(two_projects.b)
+        seen = []
+        monkeypatch.setattr("rocketdoo.gui.server._stream_process", _fake_stream(seen))
+        with two_projects.client.websocket_connect(f"/ws/instance/traefik?project={two_projects.b}&env=stage") as ws:
+            assert "traefik_email" in _drain(ws)[0]
+        assert seen == []
+
+    def test_it_shares_the_environment_lock_with_deploy(self, two_projects, monkeypatch):
+        import threading
+        import time
+
+        write_env(two_projects.b, traefik_email="a@b.c")
+        release = threading.Event()
+        seen = []
+        monkeypatch.setattr("rocketdoo.gui.server._stream_process", _fake_stream(seen, release))
+        client, b = two_projects.client, two_projects.b
+        with client.websocket_connect(f"/ws/instance/deploy?project={b}&env=stage") as first:
+            time.sleep(0.1)
+            with client.websocket_connect(f"/ws/instance/traefik?project={b}&env=stage") as second:
+                assert second.receive_text() == "[error] an operation on stage is already running"
+            release.set()
+            _drain(first)
+
+
+class TestUnpackOptions:
+    def call(self, two_projects, monkeypatch, body=None):
+        seen = []
+        info = {
+            "suggested_ports": {},
+            "project": {"conflict": False, "suggested_name": "x"},
+        }
+        monkeypatch.setattr("rocketdoo.gui.api.pack_ops.core_unpack.inspect", lambda root: info)
+
+        def fake(root, **kwargs):
+            seen.append(kwargs)
+            return {"started": True, "logs_tail": []}
+
+        monkeypatch.setattr("rocketdoo.gui.api.pack_ops.core_unpack.unpack", fake)
+        kwargs = {"json": body} if body is not None else {}
+        response = two_projects.client.post("/api/pack/unpack", params={"project": str(two_projects.b)}, **kwargs)
+        assert response.json()["ok"] is True
+        return seen[0]
+
+    def test_restore_and_build_reach_the_core(self, two_projects, monkeypatch):
+        seen = self.call(two_projects, monkeypatch, {"restore": False, "build": True})
+        assert seen["restore"] is False and seen["build"] is True
+
+    def test_the_defaults_are_the_ones_of_before(self, two_projects, monkeypatch):
+        seen = self.call(two_projects, monkeypatch)
+        assert seen["restore"] is True and seen["build"] is False
+
+
+class TestMailDatabaseChoice:
+    def call(self, two_projects, monkeypatch, method, path, **params):
+        seen = {}
+        report = {"db": "x", "db_error": "", "db_archived": None}
+        monkeypatch.setattr("rocketdoo.gui.api.mail.enable", lambda root, **kw: (seen.update(enable=(root, kw)), report)[1])
+        monkeypatch.setattr("rocketdoo.gui.api.mail.disable", lambda root, **kw: (seen.update(disable=(root, kw)), report)[1])
+        monkeypatch.setattr("rocketdoo.gui.api.mail.status", lambda root: {"enabled": True})
+        monkeypatch.setattr(
+            "rocketdoo.gui.api.mail.mail_server_report",
+            lambda root, db=None: (seen.update(report=(root, db)), {"db": db, "mail_server": "active"})[1],
+        )
+        response = getattr(two_projects.client, method)(path, params={"project": str(two_projects.b), **params})
+        return response.json(), seen
+
+    def test_on_and_off_pass_the_database(self, two_projects, monkeypatch):
+        _, seen = self.call(two_projects, monkeypatch, "post", "/api/mail/on", db="x")
+        assert seen["enable"] == (two_projects.b, {"db": "x"})
+        _, seen = self.call(two_projects, monkeypatch, "post", "/api/mail/off", db="x")
+        assert seen["disable"] == (two_projects.b, {"db": "x"})
+
+    def test_without_a_database_none_is_passed(self, two_projects, monkeypatch):
+        _, seen = self.call(two_projects, monkeypatch, "post", "/api/mail/on")
+        assert seen["enable"][1] == {"db": None}
+
+    def test_status_merges_the_report_of_the_chosen_database(self, two_projects, monkeypatch):
+        body, seen = self.call(two_projects, monkeypatch, "get", "/api/mail/status", db="x")
+        assert seen["report"] == (two_projects.b, "x")
+        assert body == {"enabled": True, "db": "x", "mail_server": "active"}
+
+
+class TestCiEndpoints:
+    @pytest.fixture
+    def stub(self, monkeypatch):
+        calls = []
+        result = SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def fake(argv, **kwargs):
+            calls.append((argv, kwargs))
+            if isinstance(result.returncode, Exception):
+                raise result.returncode
+            return result
+
+        monkeypatch.setattr("rocketdoo.gui.api.ci.subprocess.run", fake)
+        return SimpleNamespace(calls=calls, result=result)
+
+    def post(self, two_projects, path, body=None, project=None):
+        return two_projects.client.post(path, params={"project": str(project or two_projects.b)}, json=body or {})
+
+    def test_init_runs_the_cli_in_the_requested_project(self, two_projects, stub):
+        import subprocess
+
+        body = self.post(two_projects, "/api/ci/init", {"install_trigger": "push", "force": True}).json()
+        assert body["ok"] is True
+        argv, kwargs = stub.calls[0]
+        assert argv[3:] == ["ci", "init", "--install-trigger", "push", "--yes", "--force"]
+        assert Path(kwargs["cwd"]) == two_projects.b
+        assert kwargs["timeout"] == 120 and kwargs["stdin"] == subprocess.DEVNULL
+
+    def test_init_without_force_leaves_the_flag_out(self, two_projects, stub):
+        self.post(two_projects, "/api/ci/init")
+        assert stub.calls[0][0][3:] == ["ci", "init", "--install-trigger", "pull_request", "--yes"]
+
+    def test_an_invalid_trigger_runs_nothing(self, two_projects, stub):
+        body = self.post(two_projects, "/api/ci/init", {"install_trigger": "--force"}).json()
+        assert body["ok"] is False and "install_trigger" in body["error"]
+        assert stub.calls == []
+
+    def test_a_failing_command_is_reported_with_its_last_line(self, two_projects, stub):
+        stub.result.returncode, stub.result.stdout, stub.result.stderr = 1, "first\n", "no project here\n"
+        body = self.post(two_projects, "/api/ci/prepare").json()
+        assert body["output"] == "first\nno project here" and body["error"] == "no project here"
+
+    def test_a_failure_without_output_names_the_exit_code(self, two_projects, stub):
+        stub.result.returncode = 3
+        assert self.post(two_projects, "/api/ci/prepare").json()["error"] == "exit 3"
+
+    def test_a_timeout_is_a_failure_not_an_exception(self, two_projects, stub):
+        import subprocess
+
+        stub.result.returncode = subprocess.TimeoutExpired("rkd", 120)
+        body = self.post(two_projects, "/api/ci/prepare").json()
+        assert body["ok"] is False and body["exit_code"] is None and "timed out" in body["error"]
+
+    def test_status_splits_the_modules_and_reports_the_workflow(self, two_projects, stub):
+        stub.result.stdout = "a,b\n"
+        workflow = two_projects.b / ".github" / "workflows"
+        workflow.mkdir(parents=True)
+        (workflow / "rkd-ci.yml").write_text("on: push\n")
+        body = two_projects.client.get("/api/ci", params={"project": str(two_projects.b)}).json()
+        assert body == {"workflow_exists": True, "modules": ["a", "b"], "warning": "", "error": ""}
+        assert stub.calls[0][0][3:] == ["ci", "modules"]
+
+    def test_modules_come_from_stdout_and_stderr_is_a_warning(self, two_projects, stub):
+        stub.result.stdout, stub.result.stderr = "a,b\n", "Error loading manifest for c\n"
+        body = two_projects.client.get("/api/ci", params={"project": str(two_projects.b)}).json()
+        assert body["modules"] == ["a", "b"] and body["warning"] == "Error loading manifest for c"
+
+    def test_status_without_modules_or_workflow(self, two_projects, stub):
+        body = two_projects.client.get("/api/ci", params={"project": str(two_projects.b)}).json()
+        assert body == {"workflow_exists": False, "modules": [], "warning": "", "error": ""}
+
+    def test_an_unknown_project_is_a_404_and_runs_nothing(self, two_projects, stub):
+        assert self.post(two_projects, "/api/ci/prepare", project="/no/registrado").status_code == 404
+        assert stub.calls == []
+
+    def test_prepare_really_creates_what_the_build_needs(self, two_projects):
+        from tests.test_ci_cli import _minimal_project
+
+        _minimal_project(two_projects.b)
+        body = self.post(two_projects, "/api/ci/prepare").json()
+        assert body["ok"] is True, body
+        assert (two_projects.b / "odoo_pg_pass").is_file()
+        assert not (two_projects.a / "odoo_pg_pass").exists()

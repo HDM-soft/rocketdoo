@@ -1165,11 +1165,16 @@ def test_the_home_has_search_filters_and_the_new_project_card():
 
 
 def test_down_only_opens_after_the_confirmation_dialog():
-    js = _js()
-    containers = js[js.index("const Containers = {") : js.index("const Modules = {")]
-    assert containers.count("/ws/docker/down") == 1
-    assert "await ask(" in containers[: containers.index("/ws/docker/down")]
-    assert "downRunning.value = true" in containers[containers.index("await ask(") :]
+    containers = _component("Containers", "Modules")
+    assert containers.count("'/ws/docker/'+termAction") == 1
+    for action in ("down", "down-volumes"):
+        assignment = f"termAction.value = '{action}'"
+        assert containers.count(assignment) == 1
+        assert "await ask(" in containers[containers.rindex("async function", 0, containers.index(assignment)) :]
+    volumes = containers[containers.index("async function bringDownWithVolumes") : containers.index("function pullImages")]
+    assert "typed:" in volumes and "psummary.value" in volumes and "projectFolder()" in volumes
+    assert "if (!(psummary.value && psummary.value.name) && !projectFolder()) return" in volumes
+    assert "termAction.value = 'pull'" in containers
 
 
 def test_the_project_header_carries_the_docker_actions():
@@ -1352,3 +1357,120 @@ def test_a_log_viewer_stops_when_its_project_goes_inactive():
 def test_a_project_releases_its_docker_operation_when_it_is_discarded():
     js = _js()
     assert "onUnmounted(() => releaseProjectOp(releaseKey))" in js
+
+
+def _component(name, following):
+    js = _js()
+    return js[js.index(f"const {name} = {{") : js.index(f"const {following} = {{")]
+
+
+def test_the_history_tab_reads_the_deploy_history_and_is_routable():
+    js = _js()
+    assert re.search(r"const TABS = \[[^\]]*'history'", js)
+    assert "'/deploy/history" in _component("HistoryTab", "Share")
+
+
+def test_the_environment_form_creates_with_init_and_edits_with_a_diff_through_patch():
+    js = _js()
+    assert "request('PATCH'" in js[js.index("const api = {") : js.index("/* ── i18n")]
+    form = _component("EnvForm", "Instances")
+    assert "'/instances/init'" in form and "api.patch('/instances/'" in form
+    assert "ssh_key: ''" in form and "nothingToChange" in form
+    instances = _component("Instances", "Services")
+    assert "<EnvForm" in instances and "$rkd instance init" not in instances.replace(" ", "")
+
+
+def test_the_remote_traefik_install_opens_only_after_the_confirmation():
+    instances = _component("Instances", "Services")
+    assert instances.count("'/ws/instance/traefik") == 1
+    install = instances[instances.index("async function installTraefik") : instances.index("function onInstallDone")]
+    assert "await ask(" in install[: install.index("'/ws/instance/traefik")]
+    assert "!!installing" in instances and "i.type==='docker'" in instances
+
+
+def test_opening_a_zip_sends_restore_and_build():
+    opener = _component("OpenZip", "NewProjectWizard")
+    restore = opener[opener.index("async function restore()") : opener.index("function onKey")]
+    assert "restore: !noRestore.value" in restore and "build: rebuild.value" in restore
+
+
+def test_the_module_deploy_sends_the_selection_and_the_skip_flags():
+    deploy = _component("Deploy", "HistoryTab")
+    assert "'/ws/deploy/run?target='" in deploy and "'&modules='" in deploy
+    assert "'&skip_backup='" in deploy and "'&skip_validation='" in deploy
+
+
+def test_mailpit_calls_carry_the_chosen_database_and_show_the_warnings():
+    services = _component("Services", "Deploy")
+    for path in ("'/mail/status' + dbQuery()", "'/mail/off' : '/mail/on') + dbQuery()"):
+        assert path in services, path
+    assert "'?db=' + encodeURIComponent(mailDb.value)" in services
+    assert "mailOutranked" in services and "mailFromFilterNote" in services and "dbs.length > 1" in services
+
+
+def test_the_hosts_guide_only_renders_for_a_local_traefik():
+    services = _component("Services", "Deploy")
+    assert "traefik.enabled && traefik.mode==='local' && traefik.guide" in services
+    assert "traefik.guide.windows" in services and "traefik.guide.wsl" in services
+
+
+def test_the_settings_tab_drives_ci_through_the_api():
+    settings = _component("SettingsTab", "TAB_COMPONENTS")
+    for path in ("'/ci/init'", "'/ci/prepare'", "'/ci'"):
+        assert path in settings, path
+    assert "['pull_request', 'push', 'manual', 'never']" in settings
+
+
+def _help_chips():
+    help_source = _component("Help", "AppDialog")
+    return re.findall(r"'(rkd [^']+)'", help_source)
+
+
+def test_the_help_reads_the_generated_reference_and_the_old_texts_are_gone():
+    assert "'/help/commands'" in _component("Help", "AppDialog")
+    assert "'/help'" in re.search(r"const GLOBAL_PATHS = \[[^\]]*\]", _js()).group(0)
+    keys = _dict_keys(_lang_dicts(_text())["en"])
+    stale = {
+        key
+        for key in keys
+        if key.startswith(("cli", "qs"))
+        or key
+        in {"quickStart", "helpProjectsDesc", "helpServicesDesc", "helpDeployDesc", "helpDashboardDesc", "helpInstancesDesc"}
+        or key == "helpSetupDesc"
+    }
+    assert not stale, sorted(stale)
+
+
+def test_every_command_the_guide_cites_exists_in_the_generated_reference():
+    from rocketdoo.cli import main
+    from rocketdoo.gui.api.help import command_reference
+
+    spelled = {name for item in command_reference(main) for name in [item["name"], *item["aliases"]]}
+    chips = _help_chips()
+    assert len(chips) > 10
+    missing = []
+    for chip in chips:
+        words = [w for w in chip.split()[1:] if not w.startswith("-") and not w.isupper()]
+        if " ".join(words) not in spelled:
+            missing.append(chip)
+    assert not missing, missing
+
+
+def test_the_guide_does_not_advertise_commands_the_gui_leaves_out():
+    for left_out in ("rkd del", "rkd pause"):
+        assert left_out not in _js()
+
+
+def test_the_environment_form_sends_only_the_chosen_credential():
+    form = _component("EnvForm", "Instances")
+    assert form.count("[unused]: ''") == 1 and "out[unused] = ''" in form and "delete out[unused]" in form
+    assert "{ environments: { [props.env]: newEnvironment() } }" in form
+    assert "...form.value }" not in form.split("async function save")[1].split("onMounted")[0]
+
+
+def test_the_seed_selector_shows_a_translated_message_instead_of_the_docker_error():
+    js = _js()
+    assert (
+        """:title="dbsError" style="color:var(--mu);font-size:11px;margin-left:82px;">{{ $t('startProjectToListDbs') }}"""
+        in js
+    )

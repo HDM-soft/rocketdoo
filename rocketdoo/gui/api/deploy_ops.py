@@ -4,9 +4,10 @@ GUI API — Module deployment (rkd deploy group).
 
 from pathlib import Path
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ValidationError
 
+from rocketdoo.core import history
 from rocketdoo.core.models import DeployConfig
 from rocketdoo.core.ssh_manager import env_ref_name, resolve_env_ref
 from rocketdoo.gui.api.instances import CLI_COMMAND
@@ -17,6 +18,11 @@ router = APIRouter()
 
 def _deploy_yaml_path(root: Path) -> Path:
     return root / ".rkd" / "deploy.yaml"
+
+
+@router.get("/history")
+def deploy_history(limit: int = Query(20, ge=0), target: str = "", root: Path = Depends(project_root)):
+    return {"entries": history.read(root, limit=limit or None, target=target or None)}
 
 
 @router.get("/config")

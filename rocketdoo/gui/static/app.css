@@ -235,3 +235,6 @@ input:focus-visible ~ .toggle-track { outline: 2px solid var(--lk); outline-offs
 .wizard-summary dt { color: var(--mu); }
 .wizard-summary dd { margin: 0; }
 @media (max-width: 768px) { .profile-grid { grid-template-columns: 1fr; } }
+
+.form-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+.form-label { font-size: 12px; color: var(--mu); display: block; margin-bottom: 4px; }

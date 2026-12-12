@@ -142,7 +142,7 @@ def module_states(db: str, compose_data: dict | None = None) -> tuple[dict[str, 
     return states, ""
 
 
-def mail_servers(db: str) -> tuple[list[dict], str]:
+def mail_servers(db: str, compose_data: dict | None = None) -> tuple[list[dict], str]:
     """Every ir.mail_server row in `db`, ordered the way Odoo orders them.
 
     All rows are returned, active or not, so `rkd mail status` can tell
@@ -155,6 +155,7 @@ def mail_servers(db: str) -> tuple[list[dict], str]:
         "-A",
         "-F",
         "\t",
+        compose_data=compose_data,
     )
     if error:
         return [], error
