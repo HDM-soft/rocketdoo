@@ -16,11 +16,15 @@ that touches disk or Docker.
 
 import json
 import re
+import shutil
+import stat
 import subprocess
 import time
+import zipfile
 from pathlib import Path
 
 from rocketdoo.core.compose import compose_ls, run_compose, run_compose_result
+from rocketdoo.core.instance.db_import import unsafe_member
 from rocketdoo.core.mailpit import is_enabled as mailpit_is_enabled
 from rocketdoo.core.mailpit import published_ports as mailpit_published_ports
 from rocketdoo.core.pack import BACKUP_FILENAME
@@ -32,6 +36,52 @@ from rocketdoo.core.ssh_manager import copy_key_to_build_context, inject_ssh_int
 
 class UnpackError(ServiceError):
     """The environment cannot be unpacked as requested."""
+
+
+MAX_EXTRACT_BYTES = 50 * 1024**3
+MAX_EXTRACT_MEMBERS = 200_000
+
+
+def extract(zip_path: Path | str, dest: Path | str) -> Path:
+    """Extract a shared environment ZIP into a new directory `dest`.
+
+    Every member is validated before anything is written: an unsafe path, a
+    symbolic link or a missing `rkd-shared.json` at the root rejects the whole
+    archive and `dest` is never created. If extraction fails midway, `dest` is
+    removed.
+    """
+    zip_path, dest = Path(zip_path), Path(dest)
+    if dest.exists():
+        raise UnpackError(f"{dest} already exists", hint="Choose another name or folder.")
+    try:
+        archive = zipfile.ZipFile(zip_path)
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise UnpackError(f"{zip_path} is not a readable ZIP file", hint=str(exc)) from exc
+    with archive:
+        infos = archive.infolist()
+        for info in infos:
+            if unsafe_member(info.filename):
+                raise UnpackError(f"unsafe path inside the archive: {info.filename!r}")
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise UnpackError(f"symbolic link inside the archive: {info.filename!r}")
+        if len(infos) > MAX_EXTRACT_MEMBERS or sum(info.file_size for info in infos) > MAX_EXTRACT_BYTES:
+            raise UnpackError(
+                f"{zip_path.name} is too large to extract",
+                hint="It exceeds the limit on members or uncompressed size.",
+            )
+        if "rkd-shared.json" not in {info.filename for info in infos}:
+            raise UnpackError(
+                f"{zip_path.name} is not a shared rkd environment: it has no rkd-shared.json",
+                hint="Pack the environment with `rkd pack` and open that ZIP.",
+            )
+        try:
+            archive.extractall(dest)
+        except BaseException as exc:
+            shutil.rmtree(dest, ignore_errors=True)
+            if isinstance(exc, (OSError, ValueError)):
+                raise UnpackError(f"could not extract {zip_path.name}", hint=str(exc)) from exc
+            raise
+    return dest
 
 
 # ─── low-level helpers ───────────────────────────────────────────────────────

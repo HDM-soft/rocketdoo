@@ -33,6 +33,7 @@ from rocketdoo.core.mailpit import _is_enabled, _toggle_compose, _toggle_smtp  #
 from rocketdoo.gui.server import create_app  # noqa: E402
 from rocketdoo.init_project import init_from_profile  # noqa: E402
 from rocketdoo.scaffold import scaffold_project  # noqa: E402
+from tests.conftest import ProjectClient  # noqa: E402
 
 
 def _active_smtp_keys(conf: str) -> dict[str, str]:
@@ -67,8 +68,7 @@ def mailpit_project(project_dir):
 
 @pytest.fixture
 def client(project_dir):
-    app = create_app()
-    return fastapi_testclient.TestClient(app, headers={"X-RKD-Token": app.state.rkd_token})
+    return ProjectClient(create_app(initial_dir=project_dir), project_dir)
 
 
 @pytest.fixture
@@ -315,17 +315,19 @@ class TestAmbiguousDatabase:
         assert body["error"] == body["db_error"]
 
 
-class TestNoComposeFile:
-    def test_mail_on_reports_the_reason(self, client, project_dir, mailpit_double):
+class TestNotAProject:
+    @pytest.fixture
+    def client(self, bare_client):
+        return bare_client
+
+    def test_mail_on_is_refused(self, client, project_dir, mailpit_double):
         response = client.post("/api/mail/on")
 
-        assert response.status_code == 200
-        assert response.json() == {"ok": False, "error": "No docker-compose.yaml found."}
+        assert response.status_code == 404
         assert mailpit_double == []
 
-    def test_mail_off_reports_the_reason(self, client, project_dir, mailpit_double):
+    def test_mail_off_is_refused(self, client, project_dir, mailpit_double):
         response = client.post("/api/mail/off")
 
-        assert response.status_code == 200
-        assert response.json() == {"ok": False, "error": "No docker-compose.yaml found."}
+        assert response.status_code == 404
         assert mailpit_double == []

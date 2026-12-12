@@ -37,6 +37,8 @@ def unpack_info(root: Path = Depends(project_root)):
         "meta": info["meta"],
         "ssh_keys": info["ssh_keys"],
         "project": info["project"],
+        "port_conflicts": info["port_conflicts"],
+        "suggested_ports": info["suggested_ports"],
         # Plain existence, like /status reports it: the SPA gates the unpack
         # button on that endpoint's flag, and two answers to the same
         # question under the same key is a trap. `meta` already comes back

@@ -1,7 +1,7 @@
-"""Invariants for the color tokens in `rocketdoo/gui/static/index.html`.
+"""Invariants for the GUI static files under `rocketdoo/gui/static/`.
 
-The GUI is a single-file Vue 3 SPA with all CSS in one `<style>` block and no
-build step. Colors live as CSS custom properties declared in three theme
+The GUI is a Vue 3 SPA split into `index.html` (shell), `app.css`, `i18n.js`
+(the `L` dictionaries) and `app.js`, with no build step. Colors live as CSS custom properties declared in three theme
 blocks: the light-mode default `:root`, `@media (prefers-color-scheme: dark)`
 and `:root[data-theme="dark"]`. RGB triplets used for translucent overlays
 (`rgba(var(--br-rgb), .3)`) are declared the same way, as a component token
@@ -32,10 +32,16 @@ already puts in the tab order (`<button>`, or `<a href="...">`), never a bare
 amount of `:focus-visible` CSS makes them keyboard-operable.
 """
 
+import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
-INDEX_HTML = Path(__file__).resolve().parent.parent / "rocketdoo" / "gui" / "static" / "index.html"
+import pytest
+
+STATIC = Path(__file__).resolve().parent.parent / "rocketdoo" / "gui" / "static"
+INDEX_HTML = STATIC / "index.html"
 
 HEX_RE = re.compile(r"(?<!&)#[0-9A-Fa-f]{3,8}")
 # A color function is only a literal when its first argument is a number: `rgba(var(--x),.4)`
@@ -93,7 +99,7 @@ ON_BR_USAGES = {
     "input:checked ~ .toggle-track::before { transform: translateX(18px); background: var(--on-br); }": (
         "checked toggle knob, sits on the track, which is --br once checked"
     ),
-    '<span v-html="I.rocket" style="width:18px;height:18px;color:var(--on-br);"></span>': (
+    '<span v-html="I.rocket" style="width:16px;height:16px;color:var(--on-br);"></span>': (
         "logo rocket icon, .logo-icon background gradient starts at --br"
     ),
 }
@@ -212,7 +218,7 @@ ALLOWED_LITERAL_PHRASES = {
 # calls; `lines.value.push(` is the one non-object `.push()` call in the file — every other
 # `.push()` call site pushes a variable, a spread, or an object, never a literal (verified by hand;
 # see the review). `output.value =` is a plain assignment, not a call.
-SINK_CALL_RE = re.compile(r"\b(?:notify|confirm|alert)\(|lines\.value\.push\(")
+SINK_CALL_RE = re.compile(r"\b(?:notify|confirm|alert|ask)\(|lines\.value\.push\(")
 OUTPUT_VALUE_RE = re.compile(r"output\.value\s*=\s*([^;\n]*)")
 # A generic net for any other text-returning helper following the same shape as `updateReason()`
 # (three `return '...'` sentences that predate this sink list). Restricted to literals containing
@@ -278,20 +284,28 @@ BORDER_CONTRAST_PAIRS = [
 ]
 
 
-def _text():
+def _shell():
     return INDEX_HTML.read_text()
 
 
-def _style_block(text):
-    match = re.search(r"<style>(.*?)</style>", text, re.S)
-    assert match, "expected a single <style> block in index.html"
-    return match
+def _css():
+    return (STATIC / "app.css").read_text()
 
 
-def _script_block(text):
-    match = re.search(r"<script>(.*)</script>", text, re.S)
-    assert match, "expected a single <script> block in index.html"
-    return match
+def _dict():
+    return (STATIC / "i18n.js").read_text()
+
+
+def _js():
+    return (STATIC / "app.js").read_text()
+
+
+def _script():
+    return _dict() + "\n" + _js()
+
+
+def _text():
+    return "\n".join((_shell(), _css(), _script()))
 
 
 def _root_light_match(style):
@@ -334,10 +348,9 @@ def _theme_blocks(style):
     }
 
 
-def _style_outside_theme_blocks(text):
-    """The `<style>` body and the rest of the document, with the three theme blocks removed."""
-    style_match = _style_block(text)
-    style = style_match.group(1)
+def _style_outside_theme_blocks():
+    """The stylesheet and the rest of the files, with the three theme blocks removed."""
+    style = _css()
 
     theme_spans = sorted(
         (
@@ -351,8 +364,7 @@ def _style_outside_theme_blocks(text):
     for start, end in theme_spans:
         style_outside_themes = style_outside_themes[:start] + style_outside_themes[end:]
 
-    outside_style_tag = text[: style_match.start()] + text[style_match.end() :]
-    return style_outside_themes, outside_style_tag
+    return style_outside_themes, "\n".join((_shell(), _script()))
 
 
 def _hex_to_rgb(hexval):
@@ -389,7 +401,7 @@ def _contrast_ratio(hex_a, hex_b):
 
 def test_every_used_token_is_declared_in_root():
     text = _text()
-    style = _style_block(text).group(1)
+    style = _css()
     declared = _tokens(_root_light_match(style).group(1))
     used = set(VAR_USE_RE.findall(text))
     missing = used - declared
@@ -397,7 +409,7 @@ def test_every_used_token_is_declared_in_root():
 
 
 def test_theme_blocks_declare_the_same_token_set():
-    style = _style_block(_text()).group(1)
+    style = _css()
     light = _tokens(_root_light_match(style).group(1))
     media_dark = _tokens(_media_dark_match(style).group(1))
     attr_dark = _tokens(_attr_dark_match(style).group(1))
@@ -407,7 +419,7 @@ def test_theme_blocks_declare_the_same_token_set():
 
 
 def test_no_color_literals_outside_the_three_theme_blocks():
-    style_outside_themes, outside_style_tag = _style_outside_theme_blocks(_text())
+    style_outside_themes, outside_style_tag = _style_outside_theme_blocks()
     haystack = style_outside_themes + outside_style_tag
 
     found = set(COLOR_LITERAL_RE.findall(haystack))
@@ -419,7 +431,7 @@ def test_no_color_literals_outside_the_three_theme_blocks():
 
 
 def test_terminal_hex_exceptions_are_only_the_log_level_colors():
-    style_outside_themes, outside_style_tag = _style_outside_theme_blocks(_text())
+    style_outside_themes, outside_style_tag = _style_outside_theme_blocks()
     haystack = style_outside_themes + outside_style_tag
 
     failures = []
@@ -435,7 +447,7 @@ def test_terminal_hex_exceptions_are_only_the_log_level_colors():
 
 
 def test_contrast_pairs_meet_wcag_thresholds():
-    style = _style_block(_text()).group(1)
+    style = _css()
     failures = []
     for block_name, values in _theme_blocks(style).items():
         for fg, bg, threshold in CONTRAST_PAIRS:
@@ -448,7 +460,7 @@ def test_contrast_pairs_meet_wcag_thresholds():
 
 
 def test_tinted_badge_pairs_meet_wcag_thresholds():
-    style = _style_block(_text()).group(1)
+    style = _css()
     failures = []
     for block_name, values in _theme_blocks(style).items():
         for fg, tint, alpha, surface, threshold in TINTED_CONTRAST_PAIRS:
@@ -463,7 +475,7 @@ def test_tinted_badge_pairs_meet_wcag_thresholds():
 
 
 def test_border_pairs_meet_wcag_non_text_threshold():
-    style = _style_block(_text()).group(1)
+    style = _css()
     failures = []
     for block_name, values in _theme_blocks(style).items():
         for fg, bg, threshold in BORDER_CONTRAST_PAIRS:
@@ -508,7 +520,7 @@ def test_no_other_text_color_shares_an_inline_term_b_background():
 
 
 def test_click_handlers_only_on_natively_interactive_tags():
-    script = _script_block(_text()).group(1)
+    script = _script()
     violations = []
     for match in TAG_OPEN_RE.finditer(script):
         tag, attrs = match.group(1), match.group(2)
@@ -526,7 +538,7 @@ def test_click_handlers_only_on_natively_interactive_tags():
 
 def _lang_dicts(text):
     match = LANG_DICT_RE.search(text)
-    assert match, "expected `const L = { es: {...}, en: {...} }` in index.html"
+    assert match, "expected `const L = { es: {...}, en: {...} }` in i18n.js"
     return {"es": match.group(1), "en": match.group(2)}
 
 
@@ -535,7 +547,7 @@ def _dict_keys(block_text):
 
 
 def test_i18n_dictionaries_have_matching_keys():
-    dicts = _lang_dicts(_text())
+    dicts = _lang_dicts(_dict())
     es_keys, en_keys = _dict_keys(dicts["es"]), _dict_keys(dicts["en"])
     assert es_keys, "L.es declared no keys"
     assert es_keys == en_keys, (
@@ -545,7 +557,7 @@ def test_i18n_dictionaries_have_matching_keys():
 
 def test_i18n_no_unused_or_undeclared_translation_keys():
     text = _text()
-    script = _script_block(text).group(1)
+    script = _script()
     declared = _dict_keys(_lang_dicts(text)["en"])
     used = set(TRANSLATION_CALL_RE.findall(script))
     assert not (used - declared), f"$t()/t() called with a key never declared in L: {sorted(used - declared)}"
@@ -553,7 +565,7 @@ def test_i18n_no_unused_or_undeclared_translation_keys():
 
 
 def _templates(text):
-    script = _script_block(text).group(1)
+    script = _script()
     templates = TEMPLATE_LITERAL_RE.findall(script)
     assert len(templates) >= 10, "expected one `template: `...`` string per component"
     return templates
@@ -682,7 +694,7 @@ ALLOWED_LITERAL_PHRASES_WORDS = {word for phrase in ALLOWED_LITERAL_PHRASES for 
 
 
 def _script_without_templates_and_dict(text):
-    script = _script_block(text).group(1)
+    script = _script()
     script = LANG_DICT_RE.sub(" ", script)
     script = TEMPLATE_LITERAL_RE.sub(" ", script)
     return script
@@ -749,7 +761,7 @@ def test_i18n_interpolation_placeholders_match_call_sites():
     languages, or a call site passing the wrong variable name: `t()` doesn't substitute a missing
     placeholder, it just leaves the literal `{count}` on screen (T4 review I3)."""
     text = _text()
-    script = _script_block(text).group(1)
+    script = _script()
     dicts = _lang_dicts(text)
     es_entries = dict(DICT_ENTRY_RE.findall(dicts["es"]))
     en_entries = dict(DICT_ENTRY_RE.findall(dicts["en"]))
@@ -786,7 +798,7 @@ def test_document_lang_attribute_follows_selected_language():
     pronunciation rules to translated text. `document.documentElement.lang` must be set once at
     `lang` ref creation and again inside the `watch(lang, ...)` callback that already persists
     the choice to `localStorage`."""
-    script = _script_block(_text()).group(1)
+    script = _script()
     assert len(LANG_ATTR_SYNC_RE.findall(script)) >= 2, (
         "expected document.documentElement.lang to be assigned both at init and inside the `lang` watcher"
     )
@@ -865,7 +877,7 @@ def _split_top_level(text, sep):
 
 
 def test_setup_return_keys_are_all_used_in_their_own_template():
-    script = _script_block(_text()).group(1)
+    script = _script()
     violations = []
     for template_body, keys in _setup_return_keys_per_template(script):
         for key in keys:
@@ -904,7 +916,7 @@ def test_the_no_token_screen_offers_a_way_back_in():
     then explained where the real URL was and stopped there, which leaves the
     user hunting for the right terminal with no way to act from the page.
     """
-    html = INDEX_HTML.read_text()
+    html = _script()
     card = html[html.index('v-if="authError"') :]
     card = card[: card.index("<div v-else")]
 
@@ -919,7 +931,7 @@ def test_the_token_is_remembered_for_a_bare_url_arrival():
     would cost the ability to copy that URL onward, which today works. This
     only adds a fallback for when the URL carries nothing.
     """
-    html = INDEX_HTML.read_text()
+    html = _script()
 
     # The whole resolution block, not the two calls spotted separately: both
     # names appear elsewhere (the helpers themselves, and the paste path), so
@@ -942,7 +954,7 @@ if (TOKEN) {
 
 def test_the_mailpit_ports_are_not_hardcoded():
     """The card and the help text read the published ports instead of 8025/1025."""
-    html = INDEX_HTML.read_text()
+    html = _script()
 
     assert "8025" not in html
     assert ":1025" not in html
@@ -953,7 +965,7 @@ def test_the_mailpit_ports_are_not_hardcoded():
 def test_rebuild_goes_through_the_terminal_not_the_removed_build_endpoint():
     """The gitman button posted to /docker/build, which builds the image but
     leaves the containers on the old one and dies at 300 s."""
-    html = INDEX_HTML.read_text()
+    html = _script()
 
     assert "/docker/build" not in html
     assert 'url="/ws/docker/rebuild"' in html
@@ -963,7 +975,7 @@ def test_rebuild_goes_through_the_terminal_not_the_removed_build_endpoint():
 def test_rebuild_and_module_update_exclude_each_other():
     """A rebuild recreates the container a module update execs into, so both
     entry points read one shared flag and say why they are disabled."""
-    html = INDEX_HTML.read_text()
+    html = _script()
 
     assert "dockerOp.value !== 'rebuild'" in html
     assert html.count("dockerOp!==''") == 2
@@ -972,7 +984,7 @@ def test_rebuild_and_module_update_exclude_each_other():
 
 
 def test_the_panel_terminal_is_labelled_with_the_command_that_runs():
-    html = INDEX_HTML.read_text()
+    html = _script()
 
     assert "'docker compose '+termAction" not in html
     assert "'up -d --build'" in html
@@ -983,7 +995,7 @@ def test_the_mailpit_card_does_not_offer_a_link_to_a_stopped_container():
     is commented or not, so the card showed a port for a disabled service and
     an "open" link for a container that was not running (#249).
     """
-    html = INDEX_HTML.read_text()
+    html = _script()
 
     assert "mail.enabled && mail.smtp_port" in html
     assert "mail.enabled && mail.web_port" in html
@@ -1004,17 +1016,17 @@ STYLESHEET_HREF_RE = re.compile(r'<link[^>]*\brel="stylesheet"[^>]*\bhref="([^"]
 
 
 def test_no_script_is_loaded_over_the_network():
-    for src in SCRIPT_SRC_RE.findall(_text()):
+    for src in SCRIPT_SRC_RE.findall(_shell()):
         assert not src.startswith(("http://", "https://", "//")), src
 
 
 def test_no_stylesheet_is_loaded_over_the_network():
-    for href in STYLESHEET_HREF_RE.findall(_text()):
+    for href in STYLESHEET_HREF_RE.findall(_shell()):
         assert not href.startswith(("http://", "https://", "//")), href
 
 
 def test_every_local_script_exists_in_the_package():
-    for src in SCRIPT_SRC_RE.findall(_text()):
+    for src in SCRIPT_SRC_RE.findall(_shell()):
         name = src.removeprefix("/static/")
         assert (INDEX_HTML.parent / name).is_file(), src
 
@@ -1032,7 +1044,7 @@ def test_the_vendored_vue_keeps_its_license_banner():
 def test_the_import_goes_through_the_websocket_not_rest():
     """A database import can run for hours: it streams its output through the
     terminal and must not be a REST call that holds a threadpool slot."""
-    html = INDEX_HTML.read_text()
+    html = _script()
 
     assert "/ws/instance/import-db" in html
     assert "'/instances/import" not in html
@@ -1044,8 +1056,8 @@ def test_the_import_terminal_does_not_depend_on_the_instance_list():
     """The terminal opens its WebSocket when it mounts, and opening it runs
     the import: inside the card list, a reload or a project switch that
     unmounted the cards relaunched it with `--yes` when they came back."""
-    html = INDEX_HTML.read_text()
-    view = html[html.index("const Instances = {") : html.index("   SERVICES")]
+    html = _script()
+    view = html[html.index("const Instances = {") : html.index("\nconst ", html.index("const Instances = {"))]
     terminal = view.index('<DockerTerminal :key="importUrl"')
 
     assert view.count("rkd instance import-db --env") == 1
@@ -1055,11 +1067,288 @@ def test_the_import_terminal_does_not_depend_on_the_instance_list():
 def test_leaving_the_page_during_an_import_asks_first():
     """Reloading does not cancel the import, but its output is lost: the
     browser asks before leaving, and stops asking once the import is done."""
-    view = INDEX_HTML.read_text()
-    view = view[view.index("const Instances = {") : view.index("   SERVICES")]
+    view = _script()
+    view = view[view.index("const Instances = {") : view.index("\nconst ", view.index("const Instances = {"))]
     done = view[view.index("function onImportDone") : view.index("function closeImport")]
     close = view[view.index("function closeImport") : view.index("onActivated(load)")]
     remove = "window.removeEventListener('beforeunload', warnBeforeUnload)"
 
     assert "if (!dry.value[env]) window.addEventListener('beforeunload', warnBeforeUnload)" in view
     assert remove in done and remove in close
+
+
+def test_the_shell_loads_the_split_files_in_order():
+    sources = SCRIPT_SRC_RE.findall(_shell())
+    assert sources == ["/static/vue.global.prod.js", "/static/i18n.js", "/static/app.js"]
+    assert STYLESHEET_HREF_RE.findall(_shell()) == ["/static/app.css"]
+    assert "<style" not in _shell()
+
+
+def test_the_dictionary_file_declares_only_the_dictionary():
+    assert re.fullmatch(r"const L = \{\n.*\n\}\n", _dict(), re.S)
+    assert "Vue" not in _dict()
+
+
+def test_every_api_and_websocket_call_goes_through_with_project():
+    js = _js()
+    request = js[js.index("async function request(") : js.index("const api = {")]
+    assert "withProject(p, project)" in request
+    wsurl = js[js.index("function wsUrl(") : js.index("async function request(")]
+    assert "withProject(path, project)" in wsurl
+    assert "project = currentProject.value" in wsurl
+    for method in ("get", "post", "probe"):
+        assert re.search(rf"async {method}\(p[^)]*project = currentProject\.value\)", js), method
+
+
+def test_the_router_listens_to_hash_changes_and_knows_every_tab():
+    js = _js()
+    assert "addEventListener('hashchange'" in js
+    tabs = re.search(r"const TABS = \[([^\]]*)\]", js).group(1)
+    mapped = re.search(r"const TAB_COMPONENTS = \{(.*?)\}", js, re.S).group(1)
+    for tab in re.findall(r"'(\w+)'", tabs):
+        assert re.search(rf"\b{tab}:", mapped), tab
+
+
+def test_the_shell_has_no_sidebar_or_cwd_state():
+    js = _js()
+    for gone in ("currentPath", "loadNavCounts", "viewMap", "/workspace/navigate", 'class="sidebar"'):
+        assert gone not in js, gone
+    assert "sidebar" not in _css()
+
+
+def test_no_native_dialogs_are_used():
+    js = _js()
+    for native in ("prompt(", "confirm(", "alert("):
+        assert not re.search(rf"(?<![\w.]){re.escape(native)}", js), native
+
+
+def test_the_confirmation_dialog_is_accessible():
+    js = _js()
+    assert 'role="dialog"' in js and 'aria-modal="true"' in js
+    assert "aria-labelledby" in js and "aria-describedby" in js
+    assert "e.key === 'Escape'" in js and "e.key !== 'Tab'" in js
+    assert "opener.focus()" in js
+
+
+def test_notifications_render_in_live_regions():
+    js = _js()
+    assert 'aria-live="polite"' in js and 'aria-live="assertive"' in js
+    assert re.search(r"notifs\.value\.push\(", js)
+    assert "okNotifs" in js and "errNotifs" in js
+
+
+def test_the_layout_has_the_two_responsive_breakpoints():
+    css = _css()
+    assert "@media (max-width: 1100px)" in css
+    assert "@media (max-width: 768px)" in css
+
+
+def test_the_home_keeps_its_scanned_folders_in_local_storage():
+    js = _js()
+    assert "'rkd_scan_dirs'" in js
+    assert "localStorage.setItem(SCAN_KEY" in js and "localStorage.getItem(SCAN_KEY" in js
+
+
+def test_a_card_action_refreshes_that_card_from_the_summary():
+    js = _js()
+    done = js[js.index("async function opDone(") : js.index("function openOdooOf(")]
+    assert "api.get('/project/summary', c.path)" in done
+    assert "'/ws/docker/'+ops[c.path]" in js
+    assert "await ask(" in js[js.index("async function stop(c)") : js.index("async function opDone(")]
+
+
+def test_the_home_has_search_filters_and_the_new_project_card():
+    js = _js()
+    for needle in ('type="search"', "filterAll", "filterRunning", "filterStopped", 'href="#/new"', "proj-new", "enterProject"):
+        assert needle in js, needle
+    assert "'/workspace/navigate'" not in js
+
+
+def test_down_only_opens_after_the_confirmation_dialog():
+    js = _js()
+    containers = js[js.index("const Containers = {") : js.index("const Modules = {")]
+    assert containers.count("/ws/docker/down") == 1
+    assert "await ask(" in containers[: containers.index("/ws/docker/down")]
+    assert "downRunning.value = true" in containers[containers.index("await ask(") :]
+
+
+def test_the_project_header_carries_the_docker_actions():
+    js = _js()
+    header = js[js.index("const ProjectHeader = {") : js.index("const SummaryTab = {")]
+    for needle in (
+        "docker('up')",
+        "docker('stop')",
+        "docker('restart')",
+        "docker('rebuild')",
+        "openOdoo",
+        '<h1 class="proj-title">',
+    ):
+        assert needle in header, needle
+    assert "position: sticky" in _css()[_css().index(".proj-header {") :].split("}")[0]
+
+
+def test_deploys_stream_over_websockets_and_not_over_rest():
+    js = _js()
+    assert "'/instances/deploy'" not in js and "'/deploy/run'" not in js
+    assert "'/ws/instance/deploy?env='" in js
+    assert "'/ws/deploy/run?target='" in js
+    assert "api.post('/deploy/check'" in js
+
+
+def test_real_deploys_ask_first_and_warn_before_leaving_the_page():
+    js = _js()
+    instances = js[js.index("const Instances = {") : js.index("const Services = {")]
+    deploy_fn = instances[instances.index("async function deploy(i)") : instances.index("function onDeployDone")]
+    assert "await ask(" in deploy_fn and "typed: strict ? env : ''" in deploy_fn
+    assert "strict = !!i.seed_database || env === 'prod'" in deploy_fn
+    assert "!dry.value[env] &&" in deploy_fn
+    assert "beforeunload" in deploy_fn
+    modules = js[js.index("const Deploy = {") : js.index("const Share = {")]
+    assert "await ask(" in modules[modules.index("async function deployTarget") : modules.index("function onRunDone")]
+    assert "beforeunload" in modules
+
+
+def test_the_import_anchors_survive():
+    js = _js()
+    assert "'/ws/instance/import-db?env='" in js
+    assert "'rkd instance import-db --env '" in js
+
+
+def test_share_only_packs_and_opening_a_zip_goes_through_extract_and_ask():
+    js = _js()
+    share = js[js.index("const Share = {") : js.index("const OpenZip = {")]
+    assert "/pack/pack" in share and "/pack/unpack" not in share
+    assert "/odoo/databases" in share
+    opener = js[js.index("const OpenZip = {") : js.index("const NewProjectWizard = {")]
+    assert "'/workspace/extract'" in opener and "'/pack/unpack-info'" in opener
+    restore = opener[opener.index("async function restore()") : opener.index("function onKey")]
+    assert "await ask(" in restore and restore.index("await ask(") < restore.index("'/pack/unpack'")
+
+
+def _wizard():
+    js = _js()
+    return js[js.index("const NewProjectWizard = {") : js.index("const Home = {")]
+
+
+def test_wizard_replaces_setup_and_reads_profiles_from_the_api():
+    js = _js()
+    assert "const Setup = {" not in js
+    wizard = _wizard()
+    assert "'/setup/profiles'" in wizard
+    assert "'/setup/port/check?port='" in wizard
+    assert "odoo_port" in wizard and "vsc_port" in wizard
+
+
+def test_wizard_has_no_hardcoded_versions_in_options():
+    assert not re.search(r"<option>\s*\d+(\.0)?\s*</option>", _wizard())
+    assert not re.search(r'<option value="\d+(\.0)?">', _wizard())
+
+
+def test_wizard_creates_in_order_and_keeps_the_directory_on_failure():
+    create = _wizard()
+    create = create[create.index("async function create()") : create.index("onMounted(")]
+    assert create.index("'/workspace/mkdir'") < create.index("'/setup/scaffold'") < create.index("'/setup/init'")
+    assert "addScanDir(" in create and "wizardFailedAt" in create
+
+
+def test_summary_access_card_renders_only_with_data():
+    js = _js()
+    summary = js[js.index("const SummaryTab = {") : js.index("const Containers = {")]
+    assert 'v-if="hasAccess"' in summary
+    assert "'http://localhost:' + proj.odoo_port" in summary
+
+
+def test_docker_operation_state_is_kept_per_project():
+    js = _js()
+    assert "const dockerOp = ref(" not in js
+    assert js.count("const dockerOp = projectOp()") == 2
+
+
+def test_the_project_context_ignores_answers_for_another_project():
+    js = _js()
+    load = js[js.index("async function loadProjectContext()") : js.index("function openOdoo()")]
+    assert "const project = currentProject.value" in load
+    assert load.count("currentProject.value !== project") + load.count("currentProject.value === project") >= 3
+
+
+def test_the_project_view_stays_alive_when_leaving_it():
+    js = _js()
+    assert re.search(r"<keep-alive[^>]*>\s*<ProjectView", js)
+
+
+def test_a_failed_workspace_answer_is_not_cached():
+    js = _js()
+    load = js[js.index("async function loadWorkspace()") : js.index("function addScanDir")]
+    assert load.index("default_scan === undefined") < load.index("loaded: true")
+
+
+def test_the_dialog_closes_and_the_unload_warning_goes_with_the_view():
+    js = _js()
+    assert "d.resolve(false)" in js[js.index("addEventListener('hashchange'") : js.index("const currentProject")]
+    for view in ("const Instances = {", "const Deploy = {"):
+        body = js[js.index(view) :]
+        body = body[: body.index("\nconst ")]
+        assert "onUnmounted(() => window.removeEventListener('beforeunload'" in body
+
+
+_COMPILE_SCRIPT = """
+const fs = require('fs'), vm = require('vm')
+const [vuePath, jsPath] = process.argv.slice(1)
+const ctx = { console }; ctx.window = ctx; vm.createContext(ctx)
+vm.runInContext(fs.readFileSync(vuePath, 'utf8'), ctx)
+const source = fs.readFileSync(jsPath, 'utf8')
+const found = [...source.matchAll(/\\n  template: `([^`]*)`/g)]
+const failures = []
+for (const [, tpl] of found) {
+  const errors = []
+  ctx.Vue.compile(tpl, { onError: e => errors.push(e.code + ' ' + e.message), decodeEntities: s => s })
+  if (errors.length) failures.push(errors[0] + ' :: ' + tpl.trim().slice(0, 60))
+}
+console.log(JSON.stringify({ count: found.length, failures }))
+"""
+
+
+def _compile_templates(js_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    result = subprocess.run(
+        [node, "-e", _COMPILE_SCRIPT, str(STATIC / "vue.global.prod.js"), str(js_path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def test_every_template_compiles():
+    report = _compile_templates(STATIC / "app.js")
+    assert report["count"] >= 15
+    assert report["failures"] == []
+
+
+def test_the_template_check_sees_a_broken_template(tmp_path):
+    broken = tmp_path / "app.js"
+    broken.write_text("const A = {\n  template: `<div v-else>x</div>`\n}\n")
+    report = _compile_templates(broken)
+    assert report["count"] == 1 and len(report["failures"]) == 1
+
+
+def test_an_update_restarts_the_project_it_was_started_in():
+    js = _js()
+    modules = js[js.index("const Modules = {") : js.index("const Services = {")]
+    assert "updateProject = currentProject.value" in modules
+    done = modules[modules.index("async function onUpdateDone") : modules.index("// ── Gitman repos")]
+    assert "'/docker/service/restart', { service: 'web' }, updateProject)" in done
+
+
+def test_a_log_viewer_stops_when_its_project_goes_inactive():
+    js = _js()
+    viewer = js[js.index("const LogViewer = {") : js.index("const DockerTerminal = {")]
+    assert "onDeactivated(stop)" in viewer
+
+
+def test_a_project_releases_its_docker_operation_when_it_is_discarded():
+    js = _js()
+    assert "onUnmounted(() => releaseProjectOp(releaseKey))" in js

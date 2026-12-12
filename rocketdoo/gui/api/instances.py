@@ -197,14 +197,6 @@ def init_instances(body: InstanceInitRequest, root: Path = Depends(project_root)
             merge_environments,
         )
         from rocketdoo.core.instance.secrets_store import random_password
-        from rocketdoo.core.project_info import project_exists
-
-        # Same guard as `rkd instance init` (#246), and this endpoint writes
-        # more than a config: without an admin_passwd in the form it
-        # generates one, so an empty directory ended up holding a credential
-        # that no .gitignore covers.
-        if not project_exists(root):
-            return {"ok": False, "error": f"No Rocketdoo project in {root}. Open a project first."}
 
         manager = InstanceConfigManager(root)
         existing = manager.load() if manager.exists() else {}
@@ -293,11 +285,8 @@ def patch_instance(env: str, body: EnvPatch, root: Path = Depends(project_root))
         invalid_remote_path,
         merge_environments,
     )
-    from rocketdoo.core.project_info import project_exists
 
     try:
-        if not project_exists(root):
-            return {"ok": False, "error": f"No Rocketdoo project in {root}. Open a project first."}
         changes = {_PATCH_ALIASES.get(k, k): v for k, v in body.model_dump(exclude_unset=True).items()}
         if not changes:
             return {"ok": False, "error": "Nothing to change."}
@@ -361,42 +350,3 @@ def set_seed_database(body: SeedRequest, root: Path = Depends(project_root)):
         return {"ok": True, "env": body.env, "seed_database": body.seed_database}
     except Exception as e:
         return {"ok": False, "error": str(e)}
-
-
-class DeployRequest(BaseModel):
-    env: str
-    dry_run: bool = False
-
-
-@router.post("/deploy")
-def deploy_instance(body: DeployRequest, root: Path = Depends(project_root)):
-    result = {"ok": False, "dry_run": body.dry_run, "env": body.env}
-    try:
-        from rocketdoo.core.instance.config_manager import InstanceConfigManager
-
-        project_path = root
-        manager = InstanceConfigManager(project_path)
-        if not manager.exists():
-            return {**result, "error": "No instance.yaml found. Run rkd instance init first."}
-        env_cfg = manager.get_env(body.env)
-        if not env_cfg:
-            return {**result, "error": f"Environment '{body.env}' is not configured in instance.yaml."}
-        error = _password_error(body.env, env_cfg.get("vps") or {})
-        if error:
-            return {**result, "error": error}
-        if env_cfg.get("type", "docker") == "docker":
-            from rocketdoo.core.instance.deployer_docker import DockerInstanceDeployer
-
-            deployer = DockerInstanceDeployer(body.env, env_cfg, project_path)
-        else:
-            from rocketdoo.core.instance.deployer_native import NativeInstanceDeployer
-
-            deployer = NativeInstanceDeployer(body.env, env_cfg, project_path)
-        ok = deployer.deploy(dry_run=body.dry_run)
-        blocking = [c for c in deployer.checks if c["level"] == "block" and not c["ok"]]
-        result.update(ok=ok, checks=deployer.checks)
-        if not ok and blocking:
-            result["error"] = "; ".join(f"{c['name']}: {c['detail']}" for c in blocking)
-        return result
-    except Exception as e:
-        return {**result, "error": str(e)}
