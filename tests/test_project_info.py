@@ -262,7 +262,7 @@ class TestWhatTheGuiSendsToTheSpa:
         # the threadpool instead of freezing the event loop (#287).
         from rocketdoo.gui.api.project import get_project
 
-        return get_project()
+        return get_project(Path.cwd())
 
     def test_the_response_carries_the_whole_contract(self, community_project):
         assert set(self._body()) == set(EXPECTED_KEY_TYPES) | {"exists"}

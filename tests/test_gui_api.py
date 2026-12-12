@@ -148,14 +148,14 @@ class TestBuildUpdateCommand:
     """
 
     def _allow_only(self, monkeypatch, *databases):
-        monkeypatch.setattr("rocketdoo.gui.api.odoo.list_databases", lambda: list(databases))
+        monkeypatch.setattr("rocketdoo.gui.api.odoo.list_databases", lambda *a, **k: list(databases))
 
     def test_the_argv_matches_ca8_exactly(self, project_dir, addons_tree, monkeypatch):
         from rocketdoo.gui.api.odoo import build_update_command
 
         self._allow_only(monkeypatch, "dev")
 
-        cmd, error = build_update_command("sale_extension", "dev")
+        cmd, error = build_update_command(project_dir, "sale_extension", "dev")
 
         assert error == ""
         assert cmd == [
@@ -186,7 +186,7 @@ class TestBuildUpdateCommand:
         (evil / "__manifest__.py").write_text("{'name': 'Evil'}\n")
         self._allow_only(monkeypatch, "dev")
 
-        cmd, error = build_update_command("--load-language=es", "dev")
+        cmd, error = build_update_command(project_dir, "--load-language=es", "dev")
 
         assert cmd is None
         assert error
@@ -196,7 +196,7 @@ class TestBuildUpdateCommand:
 
         monkeypatch.setattr("rocketdoo.gui.api.odoo.list_databases", lambda *a, **k: ["--load-language=es"])
 
-        cmd, error = build_update_command("sale_extension", "--load-language=es")
+        cmd, error = build_update_command(project_dir, "sale_extension", "--load-language=es")
 
         assert cmd is None
         assert error
@@ -206,7 +206,7 @@ class TestBuildUpdateCommand:
 
         self._allow_only(monkeypatch, "dev")
 
-        cmd, error = build_update_command("not_a_real_module", "dev")
+        cmd, error = build_update_command(project_dir, "not_a_real_module", "dev")
 
         assert cmd is None
         assert error
@@ -216,7 +216,7 @@ class TestBuildUpdateCommand:
 
         self._allow_only(monkeypatch, "dev")
 
-        cmd, error = build_update_command("sale_extension", "unknown")
+        cmd, error = build_update_command(project_dir, "sale_extension", "unknown")
 
         assert cmd is None
         assert error
@@ -1273,7 +1273,13 @@ class TestSessionToken:
 
     @pytest.mark.parametrize(
         "ws_path",
-        ["/ws/docker/bogus", "/ws/logs/some-container", "/ws/odoo/update?module=m&db=d"],
+        [
+            "/ws/docker/bogus",
+            "/ws/logs/some-container",
+            "/ws/odoo/update?module=m&db=d",
+            "/ws/instance/deploy?env=stage",
+            "/ws/deploy/run?target=x",
+        ],
     )
     def test_every_websocket_route_rejects_a_missing_token(self, no_token_client, ws_path):
         """Rejected in the middleware, before the handler runs — no Docker involved."""
@@ -1788,6 +1794,50 @@ class TestInstanceSeedDatabase:
         assert client.post("/api/instances/deploy", json={"env": "stage"}).json()["checks"] == [warning]
 
 
+class TestNoHandlerReadsTheProcessCwd:
+    """Every per-project handler works on the project the request names.
+
+    The few allowed readers are the transitional cwd fallback of the project
+    resolver and the workspace endpoints that report or change the process
+    directory; Stage 2 removes them together with `navigate`.
+    """
+
+    ALLOWED = {
+        ("workspace.py", "resolve_project"),
+        ("workspace.py", "get_workspace"),
+        ("workspace.py", "mkdir_project"),
+        ("workspace.py", "navigate"),
+        ("workspace.py", "discover_projects"),
+    }
+    CWD_CALLS = {("Path", "cwd"), ("os", "getcwd"), ("os", "chdir")}
+
+    @classmethod
+    def _offenders(cls, path: Path) -> list[str]:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        found = []
+        for function in (n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+            for call in (n for n in ast.walk(function) if isinstance(n, ast.Call)):
+                func = call.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and isinstance(func.value, ast.Name)
+                    and (func.value.id, func.attr) in cls.CWD_CALLS
+                    and (path.name, function.name) not in cls.ALLOWED
+                ):
+                    found.append(f"{path.name}:{call.lineno} {function.name}")
+        return found
+
+    def test_no_handler_reads_the_process_cwd_outside_the_allowed_ones(self):
+        api = Path(__file__).resolve().parents[1] / "rocketdoo" / "gui" / "api"
+        offenders = sorted(name for f in sorted(api.rglob("*.py")) for name in self._offenders(f))
+        assert offenders == [], f"read the process cwd instead of the project the request names: {offenders}"
+
+    def test_the_guard_sees_a_violation(self, tmp_path):
+        sample = tmp_path / "sample.py"
+        sample.write_text("from pathlib import Path\n\ndef handler():\n    return Path.cwd()\n")
+        assert self._offenders(sample) == ["sample.py:4 handler"]
+
+
 class TestNoHandlerBlocksTheEventLoop:
     """FastAPI runs a `def` handler in the threadpool and an `async def` one on
     the event loop. A handler declared `async def` that does blocking work —
@@ -1839,7 +1889,7 @@ class TestNoHandlerBlocksTheEventLoop:
             and any(_called_name(d.func) == "websocket" for d in node.decorator_list if isinstance(d, ast.Call))
         }
 
-        assert set(handlers) == {"ws_docker_action", "ws_odoo_update", "ws_logs", "ws_instance_import"}
+        assert set(handlers) == {"ws_docker_action", "ws_odoo_update", "ws_logs", "ws_instance_action", "ws_deploy_action"}
         sync = sorted(name for name, node in handlers.items() if not isinstance(node, ast.AsyncFunctionDef))
         assert sync == [], f"a sync WebSocket handler does not work: {sync}"
 
@@ -1906,7 +1956,7 @@ class TestTheDeployRunEndpoint:
     def _run(**body):
         from rocketdoo.gui.api.deploy_ops import DeployRunRequest, deploy_run
 
-        return deploy_run(DeployRunRequest(target=body.pop("target", "prod"), **body))
+        return deploy_run(DeployRunRequest(target=body.pop("target", "prod"), **body), Path.cwd())
 
     def test_it_runs_at_all(self, project):
         # The regression that matters: any answer other than the AttributeError
@@ -2159,7 +2209,7 @@ class TestTheDeployValidateEndpoint:
     def _validate():
         from rocketdoo.gui.api.deploy_ops import deploy_validate
 
-        return deploy_validate()
+        return deploy_validate(Path.cwd())
 
     def test_a_healthy_project_comes_back_clean(self, addons):
         answer = self._validate()
@@ -2383,7 +2433,7 @@ class TestOneImportPerEnvironment:
         with client.websocket_connect(url) as first:
             time.sleep(0.1)
             with client.websocket_connect(url) as second:
-                assert second.receive_text() == "[error] an import into stage is already running"
+                assert second.receive_text() == "[error] an operation on stage is already running"
                 assert second.receive_text() == "\x00exit:1"
             assert len(launched) == 1
             with client.websocket_connect("/ws/instance/import-db?env=prod&from_env=stage") as other:

@@ -1,38 +1,35 @@
 import subprocess
 from pathlib import Path
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from rocketdoo.core.addons_path import ensure_addons_path
 from rocketdoo.core.compose import run_compose_result
+from rocketdoo.gui.api.workspace import project_root
 
 router = APIRouter()
 
 
 @router.post("/up")
-def docker_up():
-    # One read: a navigate() in another thread must not land between the
-    # addons_path sync and the compose call, which would start a project with
-    # another one's addons_path (#287).
-    root = Path.cwd()
+def docker_up(root: Path = Depends(project_root)):
     ensure_addons_path(root)
     return run_compose_result("up", "-d", cwd=root, timeout=None)
 
 
 @router.post("/down")
-def docker_down():
-    return run_compose_result("down")
+def docker_down(root: Path = Depends(project_root)):
+    return run_compose_result("down", cwd=root)
 
 
 @router.post("/restart")
-def docker_restart():
-    return run_compose_result("restart")
+def docker_restart(root: Path = Depends(project_root)):
+    return run_compose_result("restart", cwd=root)
 
 
 @router.post("/stop")
-def docker_stop():
-    return run_compose_result("stop")
+def docker_stop(root: Path = Depends(project_root)):
+    return run_compose_result("stop", cwd=root)
 
 
 class ServiceAction(BaseModel):
@@ -40,18 +37,18 @@ class ServiceAction(BaseModel):
 
 
 @router.post("/service/start")
-def service_start(body: ServiceAction):
-    return run_compose_result("start", body.service)
+def service_start(body: ServiceAction, root: Path = Depends(project_root)):
+    return run_compose_result("start", body.service, cwd=root)
 
 
 @router.post("/service/stop")
-def service_stop(body: ServiceAction):
-    return run_compose_result("stop", body.service)
+def service_stop(body: ServiceAction, root: Path = Depends(project_root)):
+    return run_compose_result("stop", body.service, cwd=root)
 
 
 @router.post("/service/restart")
-def service_restart(body: ServiceAction):
-    return run_compose_result("restart", body.service)
+def service_restart(body: ServiceAction, root: Path = Depends(project_root)):
+    return run_compose_result("restart", body.service, cwd=root)
 
 
 @router.get("/logs/{container_name}")

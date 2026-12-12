@@ -122,7 +122,7 @@ def filestore_bytes(odoo_container: str, db: str) -> int:
     return 0
 
 
-def module_states(db: str) -> tuple[dict[str, str], str]:
+def module_states(db: str, compose_data: dict | None = None) -> tuple[dict[str, str], str]:
     """Map `{module_name: state}` read from `ir_module_module` in `db`.
 
     `db` is not validated here: that is the trust boundary's job (the GUI
@@ -130,7 +130,7 @@ def module_states(db: str) -> tuple[dict[str, str], str]:
     duplicated with different criteria. If `db` isn't an Odoo database,
     psql fails and ({}, stderr) is returned.
     """
-    stdout, error = _psql(db, "SELECT name, state FROM ir_module_module;", "-t", "-A", "-F", "\t")
+    stdout, error = _psql(db, "SELECT name, state FROM ir_module_module;", "-t", "-A", "-F", "\t", compose_data=compose_data)
     if error:
         return {}, error
 

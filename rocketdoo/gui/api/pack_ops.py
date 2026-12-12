@@ -5,21 +5,21 @@ GUI API — Pack / Unpack environment.
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from rocketdoo.core import pack as core_pack
 from rocketdoo.core import unpack as core_unpack
+from rocketdoo.gui.api.workspace import project_root
 
 router = APIRouter()
 
 
 @router.get("/status")
-def pack_status():
-    """Check pack/unpack prerequisites in current directory."""
-    cwd = Path.cwd()
-    shared_json = cwd / "rkd-shared.json"
-    compose_exists = (cwd / "docker-compose.yaml").exists() or (cwd / "docker-compose.yml").exists()
+def pack_status(root: Path = Depends(project_root)):
+    """Check pack/unpack prerequisites in the project."""
+    shared_json = root / "rkd-shared.json"
+    compose_exists = (root / "docker-compose.yaml").exists() or (root / "docker-compose.yml").exists()
     return {
         "project_exists": compose_exists,
         "shared_json_found": shared_json.exists(),
@@ -27,13 +27,12 @@ def pack_status():
 
 
 @router.get("/unpack-info")
-def unpack_info():
+def unpack_info(root: Path = Depends(project_root)):
     """Return metadata from rkd-shared.json and available SSH keys for the
     unpack wizard, via core.unpack.inspect() (#143 T13) instead of reading
     rkd-shared.json a second time with its own parsing.
     """
-    cwd = Path.cwd()
-    info = core_unpack.inspect(cwd)
+    info = core_unpack.inspect(root)
     return {
         "meta": info["meta"],
         "ssh_keys": info["ssh_keys"],
@@ -42,7 +41,7 @@ def unpack_info():
         # button on that endpoint's flag, and two answers to the same
         # question under the same key is a trap. `meta` already comes back
         # empty when the file is there but unusable.
-        "shared_json_found": (cwd / "rkd-shared.json").exists(),
+        "shared_json_found": (root / "rkd-shared.json").exists(),
     }
 
 
@@ -71,7 +70,7 @@ class UnpackRequest(BaseModel):
 
 
 @router.post("/pack")
-def pack(body: PackRequest):
+def pack(body: PackRequest, root: Path = Depends(project_root)):
     """Pack the current environment into a ZIP file.
 
     Calls core.pack.pack() directly instead of shelling out to `rkd pack`
@@ -86,7 +85,7 @@ def pack(body: PackRequest):
 
     try:
         report = core_pack.pack(
-            Path.cwd(),
+            root,
             include_db=body.include_db,
             db_name=body.db_name,
             output=body.output_path,
@@ -154,7 +153,7 @@ def _kept_out_summary(excluded: list[str]) -> str:
 
 
 @router.post("/unpack")
-def unpack(body: UnpackRequest = UnpackRequest()):
+def unpack(body: UnpackRequest = UnpackRequest(), root: Path = Depends(project_root)):
     """Unpack a previously packed environment in the current directory.
 
     Calls core.unpack.unpack() directly instead of shelling out to `rkd
@@ -163,9 +162,6 @@ def unpack(body: UnpackRequest = UnpackRequest()):
     blocks the event loop. Port and project-name conflicts are auto-accepted -- the same
     behaviour `--yes` gives the CLI -- since there is no terminal here to ask.
     """
-    # One read: this one restores a database, so inspecting one project and
-    # unpacking into another is the worst of the four (#287).
-    root = Path.cwd()
     info = core_unpack.inspect(root)
     messages: list[str] = []
 
