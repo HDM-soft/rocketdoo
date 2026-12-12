@@ -32,8 +32,10 @@ import random
 import shutil
 import sys
 import time
+import unicodedata
 
 import click
+from pyfiglet import Figlet
 from rich.console import Console
 
 ZEN = (
@@ -126,6 +128,16 @@ class Screen:
         for offset, line in enumerate(lines):
             self.put(y + offset, x, line, color)
 
+    def centre(self, y: int, lines, color: str | None = None) -> None:
+        """Centre a block by its widest line; a bare string is a one-line block.
+
+        By the widest line and not line by line: a figlet rendering is one
+        drawing, and centring each of its rows on its own shears it.
+        """
+        if isinstance(lines, str):
+            lines = (lines,)
+        self.block(y, max(0, (self.width - max(map(len, lines))) // 2), lines, color)
+
     def render(self) -> str:
         rows = []
         for y in range(self.height):
@@ -155,6 +167,77 @@ def encodable(text: str, out) -> bool:
     except (UnicodeEncodeError, LookupError):
         return False
     return True
+
+
+def legible(text: str, out) -> str:
+    """`text` as the console can carry it: without its accents rather than not at all.
+
+    The drawings are guarded by `encodable()` before anything is written; the
+    messages are not, because they go out through `rich` afterwards. On a
+    stream that cannot take `ó` the accents are dropped, which reads, instead
+    of raising `UnicodeEncodeError` and taking the command down over a vowel.
+    """
+    if encodable(text, out):
+        return text
+    return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+
+
+def tell(heading: str, lines, hint: str) -> None:
+    """Print the message that follows an animation, on the normal screen.
+
+    Every hidden command ends the same way, so the shape lives in one place:
+    a heading, the text, and the line that points at the next command. The
+    text goes through `legible()` because `rich` writes it straight to a
+    console whose encoding nobody has checked.
+    """
+    console = Console()
+    console.print()
+    console.print(f"  [dim]-- {heading} --[/dim]\n")
+    for line in lines:
+        console.print(f"  {legible(line, sys.stdout)}" if line else "", style="italic bright_white")
+    console.print()
+    console.print(legible(hint, sys.stdout), style="dim")
+    console.print()
+
+
+FONTS = ("standard", "small", "mini", "short")
+_FIGLETS: dict[tuple[str, str], list[str]] = {}
+
+
+def figlet(text: str, font: str) -> list[str]:
+    """One figlet rendering, cached, trimmed of its blank top and bottom rows.
+
+    A missing or unreadable font returns no lines, so `big()` moves on to the
+    next one. The guard is wide on purpose: pyfiglet raises several of its own
+    exception types and parses font files at call time, and no font of a
+    hidden command is worth a traceback.
+    """
+    key = (text, font)
+    if key not in _FIGLETS:
+        try:
+            lines = [line.rstrip() for line in Figlet(font=font, width=400).renderText(text).split("\n")]
+        except Exception:
+            lines = []
+        while lines and not lines[0]:
+            lines.pop(0)
+        while lines and not lines[-1]:
+            lines.pop()
+        _FIGLETS[key] = lines
+    return _FIGLETS[key]
+
+
+def big(text: str, width: int, height: int | None = None, fonts=FONTS) -> list[str]:
+    """The largest figlet rendering of `text` that fits the box, or the plain text.
+
+    Falling back to the text itself is what keeps a narrow terminal readable:
+    a banner that does not fit is never drawn clipped. The fonts are ordered
+    from largest to smallest, so the first that fits is the best that fits.
+    """
+    for font in fonts:
+        lines = figlet(text, font)
+        if lines and max(map(len, lines)) <= width - 2 and (height is None or len(lines) <= height):
+            return lines
+    return [text]
 
 
 def show(draw, out, *, min_width: int, min_height: int, delay: float, needs: str = "") -> None:
@@ -205,11 +288,13 @@ def animate(out, width: int, height: int, color: bool = True, delay: float = 1.0
         flush()
         time.sleep(0.24 * delay)
 
+    band = max(1, height - 8)
     for label in ("3", "2", "1", "LIFTOFF"):
         screen.clear()
         draw_stars()
         screen.block(height - 8, left, ROCKET, CYAN)
-        screen.put(height // 2 - 2, max(0, (width - len(label)) // 2), label, GREEN if label == "LIFTOFF" else YELLOW)
+        lines = big(label, width, band)
+        screen.centre((band - len(lines)) // 2, lines, GREEN if label == "LIFTOFF" else YELLOW)
         flush()
         time.sleep(0.32 * delay)
 
@@ -240,15 +325,7 @@ def launch(delay: float = 1.0) -> None:
     not: `rkd launch | cat` still reads, it just does not move.
     """
     show(animate, sys.stdout, min_width=MIN_WIDTH, min_height=MIN_HEIGHT, delay=delay)
-
-    console = Console()
-    console.print()
-    console.print("  [dim]-- zen de odoo --[/dim]\n")
-    for line in random.choice(ZEN).split("\n"):
-        console.print(f"  {line}", style="italic bright_white")
-    console.print()
-    console.print(f"  {HINT}", style="dim")
-    console.print()
+    tell("zen de odoo", random.choice(ZEN).split("\n"), f"  {HINT}")
 
 
 @click.command(name="launch", hidden=True)
@@ -270,6 +347,8 @@ MESSAGE = (
     "Nadie se salvó por tener un plan. Se salvaron por medir antes de encender.",
 )
 
+SNOOPY_HINT = "Medir antes de encender también vale para el server. Sobre todo cuando ya se cayó."
+
 
 def burn(out, width: int, height: int, color: bool = True, delay: float = 1.0) -> None:
     """Draw the burn onto `out`, which the caller has put in alternate screen.
@@ -290,9 +369,6 @@ def burn(out, width: int, height: int, color: bool = True, delay: float = 1.0) -
             if x > 2 and y % 3 == 0:
                 screen.put(y, x - 2, ".", dim)
 
-    def centred(row: int, text: str, style: str | None) -> None:
-        screen.put(row, max(0, (width - len(text)) // 2), text, style)
-
     def frame(x: int, elapsed: float, burning: bool) -> None:
         screen.clear()
         for star_y, star_x, char in stars:
@@ -304,17 +380,21 @@ def burn(out, width: int, height: int, color: bool = True, delay: float = 1.0) -
             screen.put(top + TAIL_ROW, x - len(plume), plume, YELLOW if color else None)
         style = (YELLOW if burning else GREEN) if color else None
         filled = int(BAR_WIDTH * elapsed / BURN_SECONDS)
-        centred(height - 3, f"LM BURN    T+{elapsed:04.1f}", style)
-        centred(height - 2, "[" + "#" * filled + "-" * (BAR_WIDTH - filled) + "]", style)
+        screen.centre(height - 3, f"LM BURN    T+{elapsed:04.1f}", style)
+        screen.centre(height - 2, "[" + "#" * filled + "-" * (BAR_WIDTH - filled) + "]", style)
 
     def flush() -> None:
         out.write(screen.render())
         out.flush()
 
+    title = [big(line, width, (height - 1) // 2) for line in ("APOLLO 13", "1970")]
     for shown in range(2):
         screen.clear()
-        for row, line in enumerate(("APOLLO 13", "1970")[: shown + 1]):
-            centred(height // 2 - 1 + row, line, CYAN if color else None)
+        plate = title[: shown + 1]
+        row = max(0, (height - sum(len(part) for part in plate) - len(plate) + 1) // 2)
+        for part in plate:
+            screen.centre(row, part, CYAN if color else None)
+            row += len(part) + 1
         flush()
         time.sleep(0.5 * delay)
 
@@ -327,10 +407,11 @@ def burn(out, width: int, height: int, color: bool = True, delay: float = 1.0) -
         if step < steps:
             time.sleep(0.1 * delay)
 
+    banner = big("SHUTDOWN", width, top)
     for _ in range(6):
         frame(start + drift, BURN_SECONDS, False)
-        centred(0, "SHUTDOWN", GREEN if color else None)
-        centred(1, "ON COURSE FOR EARTH", GREEN if color else None)
+        screen.centre(0, banner, GREEN if color else None)
+        screen.centre(height - 1, "ON COURSE FOR EARTH", GREEN if color else None)
         flush()
         time.sleep(0.25 * delay)
 
@@ -349,18 +430,225 @@ def snoopy(delay: float = 1.0) -> None:
         delay=delay,
         needs=SNOOPY_ART,
     )
-
-    console = Console()
-    console.print()
-    console.print("  [dim]-- apolo 13 --[/dim]\n")
-    for line in MESSAGE:
-        console.print(f"  {line}" if line else "", style="italic bright_white")
-    console.print()
-    console.print("      rkd instance deploy --env prod --dry-run", style="dim")
-    console.print()
+    tell("apolo 13", MESSAGE + ("", "    rkd instance deploy --env prod --dry-run"), f"  {SNOOPY_HINT}")
 
 
 @click.command(name="snoopy", hidden=True)
 def snoopy_command():
     """Fourteen seconds."""
     snoopy()
+
+
+DOWN = tuple(
+    line.replace(BLANK, " ")
+    for line in (
+        "⢅⢍⠪⡑⢍⠪⡑⢍⠪⡑⢍⠪⡑⢍⠪⡑⢍⠪⡑⢍⠪⡑⢍⠪⡑⢍⠪⡑⡍⠅⠁⠁⠁⠁⠁⠁⠁⠁⠁⠁⠁⠁⠁⠡⠩⢸⡩⡝⡭⢝⢝⡝⡭⡫⡭⡝",
+        "⡂⢆⢃⠪⡂⡣⡑⢅⢕⢘⠔⡑⢌⠪⡨⢨⠢⡑⢌⠢⡑⢌⢢⢑⢅⠣⠑⠁⠈⠀⠀⠐⠀⠂⠐⡀⠐⠀⠀⠁⠀⠁⠈⠠⠑⠱⡸⡘⡜⢜⢜⢜⢜⢜⢜⢜",
+        "⢌⠢⡑⠕⢌⢂⠪⡐⢔⠡⠊⢌⠢⡑⡨⢂⢑⠌⡢⢃⢅⠕⢔⠁⠂⠀⠀⠀⠀⠠⠁⠅⠌⢌⠔⡠⠡⡈⠄⠀⠠⠀⠁⠀⠄⠂⠀⢑⠸⡘⡔⡕⡕⡕⡕⡕",
+        "⢐⠅⡪⠨⡂⠅⠕⠈⡀⡐⠈⠠⠐⡐⡐⢅⠢⡑⢌⠢⢢⢑⠅⠀⠀⠀⠀⠀⠈⠌⢌⠪⡘⢔⠱⡘⢌⢢⠨⡠⠀⡀⡀⠀⡀⠄⠈⠀⠄⠌⡺⣜⢼⢜⡼⣜",
+        "⢐⠡⢂⠅⢌⠌⡐⢐⠠⠀⠐⠈⡐⠄⢌⠢⡱⡨⢢⢃⠇⡎⡪⡀⠀⠂⠀⠀⠨⡊⡆⡕⠜⠀⢅⠂⢅⠆⡇⢎⢐⢐⢄⠕⡠⠀⠀⠂⠠⢁⡺⣮⢯⣷⣻⣞",
+        "⡐⢅⢢⠡⡑⡐⠨⠐⠀⠈⠀⠀⠀⠑⡐⢅⠣⡊⡪⡂⢇⠕⢜⢸⠰⡀⡀⠂⢁⠈⠢⡂⡂⠡⢐⢈⡂⡇⡕⡕⡕⡕⡥⡑⢔⠁⠀⡈⣐⡴⣯⢯⣟⡾⣾⢽",
+        "⡪⡪⡢⣇⠇⠀⠁⠀⠀⠀⠀⠀⠈⠀⠀⠀⡑⡱⠰⡘⢔⢑⢅⢣⠣⡣⡣⡢⡢⡠⢡⢃⢪⠨⡂⡇⡎⡎⡎⡎⡎⡧⡣⡪⢌⢄⣰⡼⣞⣯⣯⢿⣺⣯⣟⡿",
+        "⡪⣎⢏⠮⠅⠐⠐⠠⠁⠂⠁⠐⠀⠠⠀⠀⠈⠈⠊⢜⢌⠪⡢⡑⡅⡣⡪⡪⡪⡪⡢⡱⠨⡊⢜⢜⢜⢜⢜⢜⢜⢜⡕⢕⠕⡙⡾⡽⡯⣗⡯⣟⣗⣷⣫⣟",
+        "⡑⠀⠀⠀⠀⠀⡈⠄⡂⠢⢨⠠⠡⡂⡂⠄⠀⠂⢀⡢⣗⣝⢔⡕⡜⣌⢆⢇⢎⢎⠢⡈⡂⡪⠢⡣⡱⡑⡅⡇⡇⢇⢇⢇⢑⠌⡞⣽⢯⣷⣻⡽⡾⣞⣾⣺",
+        "⢜⣄⠀⠀⠀⢀⠢⠡⡨⢊⠢⡑⡁⠂⢌⢆⢂⡠⣖⢯⣺⢜⡮⣮⣳⡳⣕⣧⣳⣕⠕⡐⡁⠢⢑⢌⢎⢪⠪⡨⡊⢎⠎⡐⠄⠅⡊⡪⢯⡺⣪⢯⢯⣳⣳⣽",
+        "⡧⡳⣝⢗⡬⠀⡪⠐⠀⠀⠌⡢⡐⡐⡢⡣⡺⣪⢯⢯⢾⢽⣝⣞⢮⢯⢗⣗⣗⢷⡱⡨⠘⢌⠆⡢⢃⠕⡑⠌⢌⠂⠅⠄⠅⠡⢐⠈⢮⢞⡷⣯⢿⣺⣷⣻",
+        "⢽⢝⣞⢽⡪⡂⡪⡨⡨⡐⢅⢪⢪⠐⢜⠜⣎⡯⣳⣝⣗⢯⣞⢮⡯⣯⣻⡺⣮⡻⣎⢆⠣⡑⠌⡂⠕⠨⠨⠨⠐⢈⠨⠠⠁⠅⢂⢁⠣⡑⡝⣽⣻⡽⣾⣽",
+        "⣣⢳⢕⣝⢞⢆⠕⢌⠢⡊⠔⠡⠡⡑⠅⢕⢅⢫⡳⡵⡽⣕⢯⣳⡻⣺⣪⢯⣞⢽⢽⢆⠅⠂⠁⠂⡁⠌⢐⠀⡊⡀⢂⠡⠈⠌⠠⠐⡈⡐⠨⡐⢕⢻⣳⢯",
+        "⢪⠣⡋⢎⠎⡇⡇⢅⠊⠄⠕⢁⠑⢌⢌⠢⡁⡂⠣⢯⡺⡪⡯⣺⡪⡗⡗⡗⣗⢽⡹⡹⡹⡰⠁⡄⠠⠐⡀⢂⢐⢀⠂⠌⠄⢁⠂⡡⠐⡠⢁⢂⠅⡂⡪⡫",
+    )
+)
+DOWN_ART = "".join(DOWN)
+DOWN_WIDTH = max(len(line) for line in DOWN)
+DOWN_LINES = ('"The server is down."', '"...and the backup?"')
+PUNCHLINE = "ON THE SERVER"
+DOWN_MIN_WIDTH, DOWN_MIN_HEIGHT = 60, 22
+
+DOWN_MESSAGE = (
+    "Un backup que nunca restauraste no es un backup. Es una carpeta.",
+    "",
+    "Lo que prueba que existe no es que el cron haya salido con 0: es haberlo",
+    "levantado en otro lado y haber entrado.",
+    "",
+    "    rkd instance import-db --env stage --from-env prod",
+)
+
+DOWN_HINT = "El primer bug fue una polilla de verdad. Quien la encontró fue, con todas las letras, amazing."
+
+
+def crash(out, width: int, height: int, color: bool = True, delay: float = 1.0) -> None:
+    """Draw the three beats onto `out`, which the caller has put in alternate screen.
+
+    The first two lines stay plain text and only the answer is a figlet
+    drawing: the setup is read, the punchline is seen.
+    """
+    screen = Screen(width, height, color)
+    art = DOWN[: max(1, height - 7)]
+    punch = big(PUNCHLINE, width, max(2, height - len(art) - 4))
+    left = max(0, (width - DOWN_WIDTH) // 2)
+
+    def beat(said: int, punchline: bool = False) -> None:
+        screen.clear()
+        screen.block(1, left, art, WHITE if color else None)
+        for offset, line in enumerate(DOWN_LINES[:said]):
+            style = (DIM if offset < said - 1 else CYAN) if color else None
+            screen.centre(len(art) + 2 + offset, line, style)
+        if punchline:
+            screen.centre(height - len(punch) - 1, punch, YELLOW if color else None)
+
+    def flush() -> None:
+        out.write(screen.render())
+        out.flush()
+
+    for said in (0, 1, 2):
+        beat(said)
+        flush()
+        time.sleep((0.9 if said == 0 else 1.3) * delay)
+
+    for _ in range(2):
+        beat(2, punchline=True)
+        flush()
+        time.sleep(0.12 * delay)
+        beat(2)
+        flush()
+        time.sleep(0.08 * delay)
+    beat(2, punchline=True)
+    flush()
+    time.sleep(2.4 * delay)
+
+
+def server_down(delay: float = 1.0) -> None:
+    """Animate when the terminal allows it, then print the message either way."""
+    show(
+        crash,
+        sys.stdout,
+        min_width=DOWN_MIN_WIDTH,
+        min_height=DOWN_MIN_HEIGHT,
+        delay=delay,
+        needs=DOWN_ART,
+    )
+    tell("y el backup", DOWN_MESSAGE, f"  {DOWN_HINT}")
+
+
+@click.command(name="server-down", hidden=True)
+def server_down_command():
+    """It is on the server."""
+    server_down()
+
+
+GRACE = tuple(
+    line.replace(BLANK, " ")
+    for line in (
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⣀⣀⣤⣤⣤⣤⣀⣀⣀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⣤⣶⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣶⣤⣀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣴⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣴⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡿⠟⠻⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣼⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡏⢀⣴⣦⡀⢹⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣧⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⣿⣧⠛⠿⠿⠛⣼⣿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣠⣴⡿⠛⠋⠉⠀⠀⠉⠙⠛⢿⣦⣄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⣀⣀⣀⣀⣀⣠⣾⣿⣥⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣬⣿⣷⣄⣀⣀⣀⣀⣀⣀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⣤⣴⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⣤⣀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠴⠿⠿⠿⠿⠿⠿⠿⠿⣿⣿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⣿⣿⠿⠿⠿⠿⠿⠿⠿⠿⠦⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣿⠃⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⣿⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢸⣿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⡇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢸⡷⠀⣀⡤⠤⠤⢄⡀⠀⠀⠀⠀⠀⠀⢀⡠⠤⠤⠤⣀⠀⢾⡇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢸⣿⠊⠀⠀⠀⠀⠀⠈⢣⣀⣀⣀⣀⡔⠁⠀⠀⠀⠀⠀⠑⣿⡇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⣿⣆⡀⠀⠀⠀⠀⣀⠜⠀⠀⠀⠀⠳⣀⠀⠀⠀⠀⢀⣰⣿⠃⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠹⣷⡈⠙⠒⠚⠉⠁⠀⠀⠀⠀⠀⠀⠈⠉⠓⠒⠋⢁⣾⠏⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠹⣷⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣾⠏⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠙⢿⣦⡀⠀⠀⠒⠒⠒⠒⠒⠒⠀⠀⢀⣴⡿⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠙⠿⣷⣤⣄⣀⣀⣀⣀⣠⣤⣾⠿⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣹⣿⣿⣿⣿⣿⣿⣏⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢻⣿⣿⣿⣿⣿⣿⡟⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⣤⣤⣤⣤⠀⠘⢿⣿⣿⣿⣿⡿⠃⠀⣤⣴⣤⣤⣀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣠⣴⣶⣿⣿⣿⣿⣿⣿⣧⠀⠀⠈⠉⠉⠁⠀⠀⣼⣿⣿⣿⣿⣿⣿⣷⣦⣄⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣠⣴⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⡀⢠⣦⣴⡄⢀⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⣦⣄⣀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⠀⣠⣶⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⣸⣿⣿⣇⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣶⣄⠀⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⠀⣰⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⠀⠀⠀⠀⠀",
+        "⠀⠀⠀⠀⣼⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣧⠀⠀⠀⠀",
+        "⠀⠀⠀⣼⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣧⠀⠀⠀",
+        "⠀⢀⣼⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⡀⠀",
+        "⢀⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⡀",
+    )
+)
+GRACE_ART = "".join(GRACE)
+GRACE_WIDTH = max(len(line) for line in GRACE)
+GRACE_MIN_WIDTH, GRACE_MIN_HEIGHT = 60, 24
+
+GRACE_QUOTES = (
+    ('"A ship in port is safe,', "but that's not what ships are built for.\""),
+    ('"The most dangerous phrase in the language is:', "'We've always done it this way.'\""),
+    ("\"It's easier to ask forgiveness", 'than it is to get permission."'),
+    ('"Humans are allergic to change."',),
+    ("First actual case of bug being found.", "-- Mark II log, 9 September 1947"),
+)
+
+GRACE_MESSAGE = (
+    "Grace Murray Hopper, 1906-1992. Doctora en matemáticas por Yale, programó",
+    "el Harvard Mark I durante la guerra y escribió el A-0: el primer compilador.",
+    "",
+    "Antes de eso, programar era escribir código máquina. FLOW-MATIC, el lenguaje",
+    "que vino después, fue el primero con sintaxis en inglés, y de ahí salió COBOL.",
+    "",
+    "El 9 de septiembre de 1947 encontraron una polilla trabada en un relé del",
+    "Mark II. La pegaron en el cuaderno de bitácora y anotaron al lado:",
+    '"First actual case of bug being found".',
+    "",
+    "Llegó a contraalmirante. Repartía cables de treinta centímetros y decía que",
+    "eso era un nanosegundo: lo que la luz recorre mientras tu programa espera.",
+)
+
+GRACE_HINT = "El cohete sigue en la plataforma. Siempre siguió."
+
+
+def portrait(out, width: int, height: int, color: bool = True, delay: float = 1.0) -> None:
+    """Draw the portrait onto `out`, which the caller has put in alternate screen.
+
+    Nothing is ever cleared: the banner stays, the drawing fills in row by row
+    under it, and the quote lands at the end. The drawing is trimmed from the
+    bottom when the terminal is short, because the rows that go are the
+    shoulders, and a portrait that stops at the chest is still a portrait.
+    """
+    screen = Screen(width, height, color)
+    banner = big("AMAZING GRACE", width, max(1, (height - 6) // 3))
+    quote = random.choice(GRACE_QUOTES)
+    top = len(banner) + 1
+    art = GRACE[: max(1, height - top - len(quote) - 1)]
+    left = max(0, (width - GRACE_WIDTH) // 2)
+
+    def flush() -> None:
+        out.write(screen.render())
+        out.flush()
+
+    screen.centre(0, banner, CYAN if color else None)
+    flush()
+    time.sleep(0.6 * delay)
+
+    for shown in range(1, len(art) + 1):
+        screen.block(top, left, art[:shown], WHITE if color else None)
+        flush()
+        time.sleep(0.04 * delay)
+
+    for offset, line in enumerate(quote):
+        screen.centre(height - len(quote) + offset, line, GREEN if color else None)
+    flush()
+    time.sleep(2.6 * delay)
+
+
+def amazing_grace(delay: float = 1.0) -> None:
+    """Animate when the terminal allows it, then print the message either way."""
+    show(
+        portrait,
+        sys.stdout,
+        min_width=GRACE_MIN_WIDTH,
+        min_height=GRACE_MIN_HEIGHT,
+        delay=delay,
+        needs=GRACE_ART,
+    )
+    tell("amazing grace", GRACE_MESSAGE, f"  {GRACE_HINT}")
+
+
+@click.command(name="amazing-grace", hidden=True)
+def amazing_grace_command():
+    """Fourteen inches of nanosecond."""
+    amazing_grace()

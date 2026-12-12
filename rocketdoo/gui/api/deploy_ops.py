@@ -4,25 +4,27 @@ GUI API — Module deployment (rkd deploy group).
 
 from pathlib import Path
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ValidationError
 
 from rocketdoo.core.models import DeployConfig
 from rocketdoo.core.ssh_manager import env_ref_name, resolve_env_ref
+from rocketdoo.gui.api.instances import CLI_COMMAND
+from rocketdoo.gui.api.workspace import project_root
 
 router = APIRouter()
 
 
-def _deploy_yaml_path() -> Path:
-    return Path.cwd() / ".rkd" / "deploy.yaml"
+def _deploy_yaml_path(root: Path) -> Path:
+    return root / ".rkd" / "deploy.yaml"
 
 
 @router.get("/config")
-def get_deploy_config():
+def get_deploy_config(root: Path = Depends(project_root)):
     """Read and return deploy.yaml content."""
     import yaml
 
-    p = _deploy_yaml_path()
+    p = _deploy_yaml_path(root)
     if not p.exists():
         return {"exists": False, "config": None}
     try:
@@ -32,11 +34,11 @@ def get_deploy_config():
 
 
 @router.get("/targets")
-def get_targets():
+def get_targets(root: Path = Depends(project_root)):
     """Return list of configured deploy targets."""
     import yaml
 
-    p = _deploy_yaml_path()
+    p = _deploy_yaml_path(root)
     if not p.exists():
         return {"targets": []}
     try:
@@ -68,7 +70,7 @@ class DeployInitRequest(BaseModel):
 
 
 @router.post("/init")
-def deploy_init(body: DeployInitRequest):
+def deploy_init(body: DeployInitRequest, root: Path = Depends(project_root)):
     """Create or overwrite .rkd/deploy.yaml with the provided target config."""
     import yaml
 
@@ -77,10 +79,10 @@ def deploy_init(body: DeployInitRequest):
     # Same guard as `rkd deploy init` (#246). Here it matters more: the CLI
     # needs a `cd` too far, while the GUI reaches any directory through
     # /api/workspace/navigate and this endpoint is a button.
-    if not project_exists(Path.cwd()):
-        return {"ok": False, "error": f"No Rocketdoo project in {Path.cwd()}. Open a project before configuring a deploy."}
+    if not project_exists(root):
+        return {"ok": False, "error": f"No Rocketdoo project in {root}. Open a project before configuring a deploy."}
 
-    p = _deploy_yaml_path()
+    p = _deploy_yaml_path(root)
     if p.exists() and not body.force:
         return {"ok": False, "error": "deploy.yaml already exists. Use force=true to overwrite."}
     try:
@@ -127,6 +129,78 @@ def _failed(reason: str) -> dict:
     return {"ok": False, "error": reason, "message": reason}
 
 
+def _credential_error(target: str, target_config: dict) -> str:
+    """Why this target would make the deployer prompt for a credential, or `` if it would not.
+
+    Checked before building the deployer, and not after: VPSDeployer's
+    constructor calls getpass() when auth_method is password and the variable
+    is not exported, which from here prompts on the *server's* terminal -- the
+    thread blocks on /dev/tty for good, the SPA's fetch has no timeout, and
+    whatever someone types gets persisted under .rkd/secrets/.
+    """
+    connection = target_config.get("connection", {})
+    if connection.get("ssh_key") or resolve_env_ref(connection.get("password", "")):
+        return ""
+    variable = env_ref_name(connection.get("password", "")) or "VPS_PASSWORD"
+    return (
+        f"No usable credential for '{target}': export {variable} before deploying "
+        "from the GUI, or configure an ssh_key. There is no terminal here to ask on."
+    )
+
+
+def build_deploy_run_command(
+    root: Path, target: str, modules: str, skip_backup: bool, skip_validation: bool
+) -> tuple[list[str] | None, str]:
+    """Build the argv that runs `rkd deploy run` for the GUI.
+
+    Everything the browser sends is validated by membership against the
+    project's own `deploy.yaml` and module scan, never by regex: the target
+    must exist, be a VPS and be enabled, and each module must be an
+    installable one (which also keeps a directory named like a flag out).
+    """
+    from rocketdoo.core.deploy.config_manager import DeployConfigManager
+    from rocketdoo.core.module_scanner import ModuleScanner
+
+    manager = DeployConfigManager(root)
+    try:
+        config = manager.load() if manager.config_exists() else None
+    except Exception:
+        config = None
+    if not config:
+        return None, "deploy.yaml not found or unreadable"
+    target_config = (config.get("targets") or {}).get(target)
+    if not isinstance(target_config, dict):
+        return None, f"unknown target: {target}"
+    if target_config.get("type") != "vps":
+        return None, f"target type '{target_config.get('type')}' is not supported via the GUI"
+    if target_config.get("enabled", True) is False:
+        return None, f"target '{target}' is disabled"
+    error = _credential_error(target, target_config)
+    if error:
+        return None, error
+    names = [m for m in modules.split(",") if m]
+    if names:
+        modules_config = config.get("modules") or {}
+        scanner = ModuleScanner(
+            root / modules_config.get("base_path", "addons"), exclude_patterns=modules_config.get("exclude_patterns")
+        )
+        installable = {m.name for m in scanner.get_installable_modules()}
+        unknown = sorted(n for n in names if n.startswith("-") or n not in installable)
+        if unknown:
+            return None, f"unknown modules: {', '.join(unknown)}"
+    return [
+        *CLI_COMMAND,
+        "deploy",
+        "run",
+        "-t",
+        target,
+        *(arg for name in names for arg in ("-m", name)),
+        *(["--skip-backup"] if skip_backup else []),
+        *(["--skip-validation"] if skip_validation else []),
+        "-y",
+    ], ""
+
+
 class DeployRunRequest(BaseModel):
     target: str
     modules: list[str] = []
@@ -136,7 +210,7 @@ class DeployRunRequest(BaseModel):
 
 
 @router.post("/run")
-def deploy_run(body: DeployRunRequest):
+def deploy_run(body: DeployRunRequest, root: Path = Depends(project_root)):
     """Execute a module deployment to the given target.
 
     Goes through BaseDeployer.execute(), the same entry point the CLI uses, and
@@ -151,9 +225,7 @@ def deploy_run(body: DeployRunRequest):
         from rocketdoo.core.module_scanner import ModuleScanner
         from rocketdoo.core.ssh_manager import resolve_key_path
 
-        # One read, like every other handler: a navigate() in another thread
-        # must not land between the config and the scan (#287).
-        project_path = Path.cwd()
+        project_path = root
         config_manager = DeployConfigManager(project_path)
 
         if not config_manager.config_exists():
@@ -168,18 +240,10 @@ def deploy_run(body: DeployRunRequest):
         if target_type != "vps":
             return _failed(f"Target type '{target_type}' not yet supported via GUI.")
 
-        # Before building the deployer, and not after: VPSDeployer's constructor
-        # calls getpass() when auth_method is password and the variable is not
-        # exported, which from here prompts on the *server's* terminal -- the
-        # thread blocks on /dev/tty for good, the SPA's fetch has no timeout,
-        # and whatever someone types gets persisted under .rkd/secrets/.
+        error = _credential_error(body.target, target_config)
+        if error:
+            return _failed(error)
         connection = target_config.get("connection", {})
-        if not connection.get("ssh_key") and not resolve_env_ref(connection.get("password", "")):
-            variable = env_ref_name(connection.get("password", "")) or "VPS_PASSWORD"
-            return _failed(
-                f"No usable credential for '{body.target}': export {variable} before deploying "
-                "from the GUI, or configure an ssh_key. There is no terminal here to ask on."
-            )
 
         if body.dry_run:
             # Only this target, not the whole file: a broken sibling is not a
@@ -248,13 +312,13 @@ def deploy_run(body: DeployRunRequest):
 
 
 @router.post("/validate")
-def deploy_validate():
+def deploy_validate(root: Path = Depends(project_root)):
     """Validate all Odoo modules (manifest + Python syntax)."""
     try:
         from rocketdoo.core.module_scanner import ModuleScanner
 
         # Positional, like every other call site: the parameter is addons_path.
-        scanner = ModuleScanner(Path.cwd() / "addons")
+        scanner = ModuleScanner(root / "addons")
         modules = scanner.scan()
         errors = {}
         for m in modules:

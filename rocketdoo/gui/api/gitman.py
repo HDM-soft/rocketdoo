@@ -3,23 +3,20 @@
 from pathlib import Path
 from typing import List
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from rocketdoo.core.project_info import as_text
+from rocketdoo.gui.api.workspace import project_root
 
 router = APIRouter()
 
 
-def _gitman_path() -> Path:
-    return Path.cwd() / "gitman.yaml"
-
-
 @router.get("")
-def get_gitman():
+def get_gitman(root: Path = Depends(project_root)):
     """Read gitman.yaml and return sources list."""
-    gp = _gitman_path()
+    gp = root / "gitman.yaml"
     if not gp.exists():
         return {"exists": False, "sources": [], "location": "external_addons"}
     try:
@@ -64,7 +61,7 @@ class GitmanSave(BaseModel):
 
 
 @router.post("")
-def save_gitman(body: GitmanSave):
+def save_gitman(body: GitmanSave, root: Path = Depends(project_root)):
     """Write gitman.yaml with the provided sources."""
     try:
         from rocketdoo.core.gitman_config import (
@@ -75,7 +72,6 @@ def save_gitman(body: GitmanSave):
             sync_odoo_conf_with_gitman,
         )
 
-        root = Path.cwd()
         sources = [s.model_dump() for s in body.sources]
         location = body.location or gitman_location(root / "gitman.yaml") or "external_addons"
         generate_gitman_yaml(sources=sources, output_path=root / "gitman.yaml", location=location)

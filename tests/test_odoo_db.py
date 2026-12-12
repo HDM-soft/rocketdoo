@@ -111,6 +111,18 @@ class TestModuleStates:
         assert seen["argv"][:4] == ["docker", "exec", "proj-db-1", "psql"]
         assert "dev" in seen["argv"]
 
+    def test_uses_the_container_of_the_given_compose_data(self, monkeypatch):
+        seen = {}
+
+        def _run(argv, **kw):
+            seen["argv"] = argv
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        monkeypatch.setattr(odoo_db.subprocess, "run", _run)
+        compose = {"services": {"db": {"container_name": "other-db"}}}
+        odoo_db.module_states("dev", compose)
+        assert seen["argv"][2] == "other-db"
+
 
 class TestMailServers:
     def test_parses_the_rows(self, monkeypatch):

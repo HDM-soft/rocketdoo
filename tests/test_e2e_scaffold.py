@@ -102,6 +102,13 @@ class TestScaffold:
         assert "my-own-rule/" in content
         assert ".rkd/secrets/" in content
 
+    def test_writes_into_target_dir_instead_of_the_cwd(self, project_dir, tmp_path):
+        target = tmp_path / "elsewhere"
+        target.mkdir()
+        scaffold_project(target_dir=target)
+        assert (target / "Dockerfile.jinja").exists()
+        assert not (project_dir / "Dockerfile.jinja").exists()
+
     def test_is_idempotent(self, project_dir):
         scaffold_project()
         scaffold_project()
