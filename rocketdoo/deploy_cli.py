@@ -359,7 +359,7 @@ def deploy_run(ctx, target, module, dry_run, skip_backup, skip_validation, yes):
     if not config_manager.config_exists():
         console.print("\n[red]❌ No deploy configuration found![/red]")
         console.print("[dim]💡 Run 'rkd deploy init' to create one[/dim]\n")
-        return
+        ctx.exit(1)
 
     config = config_manager.load()
 
@@ -374,14 +374,14 @@ def deploy_run(ctx, target, module, dry_run, skip_backup, skip_validation, yes):
             for t in available:
                 console.print(f"  • {t}")
         console.print()
-        return
+        ctx.exit(1)
 
     # Check if target is enabled
     if not target_config.get("enabled", True):
         console.print(f"\n[yellow]⚠️  Target '{target}' is disabled[/yellow]")
         if not Confirm.ask("Do you want to deploy anyway?", default=False):
             console.print("[dim]Cancelled[/dim]\n")
-            return
+            ctx.exit(1)
 
     # Banner
     console.print()
@@ -410,7 +410,7 @@ def deploy_run(ctx, target, module, dry_run, skip_backup, skip_validation, yes):
 
     if not all_modules:
         console.print("\n[yellow]⚠️  No modules found to deploy[/yellow]\n")
-        return
+        ctx.exit(1)
 
     # Filter specific modules if requested
     if module:
@@ -418,7 +418,7 @@ def deploy_run(ctx, target, module, dry_run, skip_backup, skip_validation, yes):
         not_found = set(module) - {m.name for m in modules_to_deploy}
         if not_found:
             console.print(f"\n[yellow]⚠️  Modules not found: {', '.join(not_found)}[/yellow]\n")
-            return
+            ctx.exit(1)
     else:
         modules_to_deploy = all_modules
 
@@ -435,18 +435,22 @@ def deploy_run(ctx, target, module, dry_run, skip_backup, skip_validation, yes):
 
         if not Confirm.ask(f"Deploy {len(modules_to_deploy)} module(s) to '{target}'?", default=False):
             console.print("[dim]Cancelled[/dim]\n")
-            return
+            ctx.exit(1)
 
     # Create deployer based on type
     target_type = target_config.get("type")
 
-    if target_type == "vps":
-        deployer = VPSDeployer(target, target_config, project_path, deploy_config=config)
-    elif target_type == "odoo-sh":
-        deployer = OdooSHDeployer(target, target_config, project_path, deploy_config=config)
-    else:
-        console.print(f"\n[red]❌ Unknown target type: {target_type}[/red]\n")
-        return
+    try:
+        if target_type == "vps":
+            deployer = VPSDeployer(target, target_config, project_path, deploy_config=config)
+        elif target_type == "odoo-sh":
+            deployer = OdooSHDeployer(target, target_config, project_path, deploy_config=config)
+        else:
+            console.print(f"\n[red]❌ Unknown target type: {target_type}[/red]\n")
+            ctx.exit(1)
+    except KeyboardInterrupt:
+        console.print("\n[yellow]⚠️  Deployment cancelled by user[/yellow]\n")
+        ctx.exit(130)
 
     # Override config if flags are set
     if skip_backup:
@@ -454,7 +458,7 @@ def deploy_run(ctx, target, module, dry_run, skip_backup, skip_validation, yes):
     if skip_validation:
         target_config["validations"] = {}
 
-    # Execute deployment
+    exit_code = 0
     try:
         modules_dict = [m.to_dict() for m in modules_to_deploy]
 
@@ -478,6 +482,7 @@ def deploy_run(ctx, target, module, dry_run, skip_backup, skip_validation, yes):
                     )
                 )
             else:
+                exit_code = 1
                 console.print()
                 console.print(
                     Panel(
@@ -487,12 +492,17 @@ def deploy_run(ctx, target, module, dry_run, skip_backup, skip_validation, yes):
 
     except KeyboardInterrupt:
         console.print("\n[yellow]⚠️  Deployment cancelled by user[/yellow]\n")
+        exit_code = 130
     except Exception as e:
+        exit_code = 1
         console.print(f"\n[red]❌ Deployment error: {e}[/red]\n")
         if ctx.obj.get("verbose"):
             import traceback
 
             console.print("[dim]" + traceback.format_exc() + "[/dim]")
+
+    if exit_code:
+        ctx.exit(exit_code)
 
 
 @deploy.command(name="validate")

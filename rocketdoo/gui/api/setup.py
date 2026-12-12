@@ -8,8 +8,10 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
+
+from rocketdoo.gui.api.workspace import project_dir
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -73,12 +75,12 @@ class ScaffoldRequest(BaseModel):
 
 
 @router.post("/scaffold")
-def scaffold(body: ScaffoldRequest):
-    """Run rkd scaffold (copies base templates to cwd)."""
+def scaffold(body: ScaffoldRequest, root: Path = Depends(project_dir)):
+    """Run rkd scaffold (copies base templates to the project directory)."""
     try:
         from rocketdoo.scaffold import scaffold_project
 
-        scaffold_project(template=body.template, force=body.force, verbose=False)
+        scaffold_project(template=body.template, force=body.force, verbose=False, target_dir=root)
         return {"ok": True}
     except Exception as e:
         return {"ok": False, "error": str(e)}
@@ -107,14 +109,14 @@ class InitRequest(BaseModel):
 
 
 @router.post("/init")
-def init_project(body: InitRequest):
+def init_project(body: InitRequest, root: Path = Depends(project_dir)):
     """
     Initialize a Rocketdoo project without the interactive questionary wizard.
     Accepts all wizard answers as JSON and calls the same underlying
     template rendering / setup functions that init_project.py uses.
     """
     try:
-        cwd = Path.cwd()
+        cwd = root
         tpl = _templates_dir()
 
         project_name = body.project_name.lower().strip()

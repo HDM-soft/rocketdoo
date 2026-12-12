@@ -3,23 +3,24 @@ import sys
 from pathlib import Path
 
 import yaml
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict
 
 from rocketdoo.core.instance.config_manager import InstanceConfigManager
 from rocketdoo.core.models import InstanceConfig
 from rocketdoo.core.ssh_manager import env_ref_name, resolve_env_ref
+from rocketdoo.gui.api.workspace import project_root
 
 router = APIRouter()
 
 
-def _load_instances() -> InstanceConfig:
+def _load_instances(root: Path) -> InstanceConfig:
     """Read .rkd/instance.yaml, whichever shape it was written in.
 
     Returns an empty config when the file is missing or unreadable: the GUI
     renders "no instances configured" rather than an error page.
     """
-    cfg = Path(".rkd") / "instance.yaml"
+    cfg = root / ".rkd" / "instance.yaml"
     if not cfg.exists():
         return InstanceConfig()
     try:
@@ -61,6 +62,28 @@ def _password_error(env: str, vps: dict) -> str:
     return ""
 
 
+CLI_COMMAND = [sys.executable, "-c", "from rocketdoo.cli import main; main()"]
+
+
+def build_deploy_command(root: Path, env: str, dry_run: bool) -> tuple[list[str] | None, str]:
+    """Build the argv that runs `rkd instance deploy` for the GUI.
+
+    The environment is validated by membership against the real
+    `instance.yaml`, and a password that would make the CLI prompt is refused
+    here: the process runs without a terminal.
+    """
+    try:
+        environments = InstanceConfigManager(root).load().get("environments", {})
+    except Exception:
+        return None, "instance.yaml not found or unreadable"
+    if env not in _ENVIRONMENTS or env not in environments:
+        return None, f"unknown environment: {env}"
+    error = _password_error(env, environments[env].get("vps") or {})
+    if error:
+        return None, error
+    return [*CLI_COMMAND, "instance", "deploy", "--env", env, *(["--dry-run"] if dry_run else []), "--yes"], ""
+
+
 def build_import_command(root: Path, env: str, from_env: str, file: str, dry_run: bool) -> tuple[list[str] | None, str]:
     """Build the argv that runs `rkd instance import-db` for the GUI.
 
@@ -91,9 +114,7 @@ def build_import_command(root: Path, env: str, from_env: str, file: str, dry_run
             return None, error
     source = ["--from-env", from_env] if from_env else ["--file", file]
     return [
-        sys.executable,
-        "-c",
-        "from rocketdoo.cli import main; main()",
+        *CLI_COMMAND,
         "instance",
         "import-db",
         "--env",
@@ -105,8 +126,8 @@ def build_import_command(root: Path, env: str, from_env: str, file: str, dry_run
 
 
 @router.get("")
-def list_instances():
-    config = _load_instances()
+def list_instances(root: Path = Depends(project_root)):
+    config = _load_instances(root)
     return {
         "instances": [
             {
@@ -166,7 +187,7 @@ class InstanceInitRequest(BaseModel):
 
 
 @router.post("/init")
-def init_instances(body: InstanceInitRequest):
+def init_instances(body: InstanceInitRequest, root: Path = Depends(project_root)):
     """Save instance configuration (.rkd/instance.yaml) from GUI form data."""
     try:
         from rocketdoo.core.instance.config_manager import (
@@ -182,10 +203,10 @@ def init_instances(body: InstanceInitRequest):
         # more than a config: without an admin_passwd in the form it
         # generates one, so an empty directory ended up holding a credential
         # that no .gitignore covers.
-        if not project_exists(Path.cwd()):
-            return {"ok": False, "error": f"No Rocketdoo project in {Path.cwd()}. Open a project first."}
+        if not project_exists(root):
+            return {"ok": False, "error": f"No Rocketdoo project in {root}. Open a project first."}
 
-        manager = InstanceConfigManager(Path.cwd())
+        manager = InstanceConfigManager(root)
         existing = manager.load() if manager.exists() else {}
         known = existing.get("environments", {})
 
@@ -264,7 +285,7 @@ def _derived_value(env: str, values: dict, field: str):
 
 
 @router.patch("/{env}")
-def patch_instance(env: str, body: EnvPatch):
+def patch_instance(env: str, body: EnvPatch, root: Path = Depends(project_root)):
     """Change the fields sent for one environment and leave every other one as it is (#310)."""
     from rocketdoo.core.instance.config_manager import (
         REMOTE_PATH_HINT,
@@ -275,7 +296,6 @@ def patch_instance(env: str, body: EnvPatch):
     from rocketdoo.core.project_info import project_exists
 
     try:
-        root = Path.cwd()
         if not project_exists(root):
             return {"ok": False, "error": f"No Rocketdoo project in {root}. Open a project first."}
         changes = {_PATCH_ALIASES.get(k, k): v for k, v in body.model_dump(exclude_unset=True).items()}
@@ -321,24 +341,20 @@ class SeedRequest(BaseModel):
 
 
 @router.post("/seed")
-def set_seed_database(body: SeedRequest):
+def set_seed_database(body: SeedRequest, root: Path = Depends(project_root)):
     """Change only the local database an environment is seeded from."""
     from rocketdoo.core.instance.config_manager import InstanceConfigManager
     from rocketdoo.core.odoo_db import list_databases
     from rocketdoo.core.project_info import read_docker_compose
 
     try:
-        # One read: list_databases() reads the cwd too, and a navigate() between
-        # the two validated the database against one project and saved it in
-        # another's instance.yaml (#287).
-        root = Path.cwd()
         manager = InstanceConfigManager(root)
         if not manager.exists():
             return {"ok": False, "error": "No instance.yaml found. Run rkd instance init first."}
         config = manager.load()
         if body.env not in config["environments"]:
             return {"ok": False, "error": f"Environment '{body.env}' is not configured in instance.yaml."}
-        if body.seed_database and body.seed_database not in list_databases(read_docker_compose(root)):
+        if body.seed_database and body.seed_database not in list_databases(read_docker_compose(root) or {}):
             return {"ok": False, "error": f"Unknown local database '{body.seed_database}'."}
         config["environments"][body.env]["seed_database"] = body.seed_database
         manager.save(config)
@@ -353,12 +369,12 @@ class DeployRequest(BaseModel):
 
 
 @router.post("/deploy")
-def deploy_instance(body: DeployRequest):
+def deploy_instance(body: DeployRequest, root: Path = Depends(project_root)):
     result = {"ok": False, "dry_run": body.dry_run, "env": body.env}
     try:
         from rocketdoo.core.instance.config_manager import InstanceConfigManager
 
-        project_path = Path.cwd()
+        project_path = root
         manager = InstanceConfigManager(project_path)
         if not manager.exists():
             return {**result, "error": "No instance.yaml found. Run rkd instance init first."}

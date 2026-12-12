@@ -306,7 +306,9 @@ class TestTheGuiDoesNotWipeThem:
         )
         monkeypatch.chdir(tmp_path)
 
-        answer = init_instances(InstanceInitRequest(environments={"prod": EnvConfig(host="h", user="u", type="native")}))
+        answer = init_instances(
+            InstanceInitRequest(environments={"prod": EnvConfig(host="h", user="u", type="native")}), Path.cwd()
+        )
 
         assert answer["ok"] is True
         back = InstanceConfigManager(tmp_path).load()["environments"]["prod"]["resources"]

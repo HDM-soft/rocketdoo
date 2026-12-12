@@ -435,7 +435,7 @@ def enable(
             **_ports_report(_block_ports(content)),
             "ports_moved": False,
             "ports_changed": {},
-            **_apply_mail_server(enable=True, db=db, compose_data=read_docker_compose(root)),
+            **_apply_mail_server(enable=True, db=db, compose_data=read_docker_compose(root) or {}),
         }
 
     chosen, ports_moved = _choose_ports(_block_ports(content), root)
@@ -455,7 +455,7 @@ def enable(
 
     started = run_compose("up", "-d", "mailpit", cwd=root, timeout=None) == 0
 
-    mail_server_report = _apply_mail_server(enable=True, db=db, compose_data=read_docker_compose(root))
+    mail_server_report = _apply_mail_server(enable=True, db=db, compose_data=read_docker_compose(root) or {})
 
     restarted = False
     if restart_web and container_running(_WEB_SERVICE, cwd=root):
@@ -501,7 +501,7 @@ def disable(
             "conf_found": True,
             "conf_updated": False,
             "restarted": False,
-            **_apply_mail_server(enable=False, db=db, compose_data=read_docker_compose(root)),
+            **_apply_mail_server(enable=False, db=db, compose_data=read_docker_compose(root) or {}),
         }
 
     run_compose("stop", "mailpit", cwd=root)
@@ -518,7 +518,7 @@ def disable(
             conf.write_text(after)
             conf_updated = True
 
-    mail_server_report = _apply_mail_server(enable=False, db=db, compose_data=read_docker_compose(root))
+    mail_server_report = _apply_mail_server(enable=False, db=db, compose_data=read_docker_compose(root) or {})
 
     restarted = False
     if restart_web and container_running(_WEB_SERVICE, cwd=root):

@@ -13,7 +13,10 @@ from starlette.datastructures import Headers, QueryParams
 from starlette.routing import get_route_path
 
 from rocketdoo import __version__
-from rocketdoo.gui.api.instances import build_import_command
+from rocketdoo.core.project_info import project_exists
+from rocketdoo.gui.api.deploy_ops import build_deploy_run_command
+from rocketdoo.gui.api.instances import build_deploy_command, build_import_command
+from rocketdoo.gui.api.workspace import resolve_project
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -186,6 +189,12 @@ def create_app(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str | N
     # with an unprotected API by omission.
     app.state.rkd_token = token or secrets.token_urlsafe(32)
 
+    app.state.projects = set()
+    app.state.initial_project = ""
+    if project_exists(Path.cwd()):
+        app.state.initial_project = str(Path.cwd().resolve())
+        app.state.projects.add(app.state.initial_project)
+
     # Added before CORSMiddleware so it ends up as the inner layer: CORS stays
     # the outermost middleware and keeps handling preflight and headers
     # exactly as before, unaffected by the token check.
@@ -243,60 +252,110 @@ def create_app(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str | N
         except Exception:
             pass
 
+    async def _refuse(websocket: WebSocket, message: str) -> None:
+        await websocket.send_text(f"[error] {message}")
+        await websocket.send_text("\x00exit:1")
+        await websocket.close()
+
+    def _project(project: str) -> Path | None:
+        return resolve_project(app.state, project)
+
+    busy: set[tuple] = set()
+
+    async def _run_locked(websocket: WebSocket, cmd: list[str], root: Path, key: tuple, name: str) -> None:
+        if key in busy:
+            await _refuse(websocket, f"an operation on {name} is already running")
+            return
+        busy.add(key)
+        try:
+            await _stream_process(websocket, cmd, timeout=None, cwd=root, detach=True)
+        finally:
+            busy.discard(key)
+
     @app.websocket("/ws/docker/{action}")
-    async def ws_docker_action(websocket: WebSocket, action: str):
+    async def ws_docker_action(websocket: WebSocket, action: str, project: str = ""):
         cmd = _DOCKER_CMDS.get(action)
         await websocket.accept()
         if not cmd:
-            await websocket.send_text(f"[error] Unknown action: {action}")
-            await websocket.send_text("\x00exit:1")
-            await websocket.close()
+            await _refuse(websocket, f"Unknown action: {action}")
             return
-        root = Path.cwd()
+        root = _project(project)
+        if root is None:
+            await _refuse(websocket, "unknown project")
+            return
         if action in _SYNC_BEFORE:
             await _sync_addons_path(websocket, root)
         await _stream_process(websocket, cmd, cwd=root)
 
     @app.websocket("/ws/odoo/update")
-    async def ws_odoo_update(websocket: WebSocket, module: str, db: str):
+    async def ws_odoo_update(websocket: WebSocket, module: str, db: str, project: str = ""):
         await websocket.accept()
+        root = _project(project)
+        if root is None:
+            await _refuse(websocket, "unknown project")
+            return
         # Both preparations are synchronous and slow: ensure_addons_path walks
         # addons/ and rewrites the conf, and build_update_command runs a
         # `docker exec psql` (timeout 15) plus a full module scan. On the event
         # loop they froze the GUI, log WebSockets included -- the same bug #287
-        # fixes on the REST side. One cwd read, passed to both.
-        root = Path.cwd()
+        # fixes on the REST side.
         await _sync_addons_path(websocket, root)
-        cmd, error = await run_in_threadpool(build_update_command, module, db)
+        cmd, error = await run_in_threadpool(build_update_command, root, module, db)
         if error:
-            await websocket.send_text(f"[error] {error}")
-            await websocket.send_text("\x00exit:1")
-            await websocket.close()
+            await _refuse(websocket, error)
             return
         await _stream_process(websocket, cmd, cwd=root)
 
-    importing: set[str] = set()
-
-    @app.websocket("/ws/instance/import-db")
-    async def ws_instance_import(websocket: WebSocket, env: str, from_env: str = "", file: str = "", dry_run: bool = False):
+    @app.websocket("/ws/instance/{action}")
+    async def ws_instance_action(
+        websocket: WebSocket,
+        action: str,
+        project: str = "",
+        env: str = "",
+        from_env: str = "",
+        file: str = "",
+        dry_run: bool = False,
+    ):
         await websocket.accept()
-        root = Path.cwd()
-        cmd, error = await run_in_threadpool(build_import_command, root, env, from_env, file, dry_run)
+        if action not in ("import-db", "deploy"):
+            await _refuse(websocket, f"Unknown action: {action}")
+            return
+        root = _project(project)
+        if root is None:
+            await _refuse(websocket, "unknown project")
+            return
+        if action == "import-db":
+            cmd, error = await run_in_threadpool(build_import_command, root, env, from_env, file, dry_run)
+        else:
+            cmd, error = await run_in_threadpool(build_deploy_command, root, env, dry_run)
         if error:
-            await websocket.send_text(f"[error] {error}")
-            await websocket.send_text("\x00exit:1")
-            await websocket.close()
+            await _refuse(websocket, error)
             return
-        if env in importing:
-            await websocket.send_text(f"[error] an import into {env} is already running")
-            await websocket.send_text("\x00exit:1")
-            await websocket.close()
+        await _run_locked(websocket, cmd, root, (str(root), env), env)
+
+    @app.websocket("/ws/deploy/{action}")
+    async def ws_deploy_action(
+        websocket: WebSocket,
+        action: str,
+        project: str = "",
+        target: str = "",
+        modules: str = "",
+        skip_backup: bool = False,
+        skip_validation: bool = False,
+    ):
+        await websocket.accept()
+        if action != "run":
+            await _refuse(websocket, f"Unknown action: {action}")
             return
-        importing.add(env)
-        try:
-            await _stream_process(websocket, cmd, timeout=None, cwd=root, detach=True)
-        finally:
-            importing.discard(env)
+        root = _project(project)
+        if root is None:
+            await _refuse(websocket, "unknown project")
+            return
+        cmd, error = await run_in_threadpool(build_deploy_run_command, root, target, modules, skip_backup, skip_validation)
+        if error:
+            await _refuse(websocket, error)
+            return
+        await _run_locked(websocket, cmd, root, (str(root), "deploy", target), target)
 
     @app.websocket("/ws/logs/{container_name}")
     async def ws_logs(websocket: WebSocket, container_name: str, tail: int = 150):

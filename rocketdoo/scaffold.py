@@ -15,7 +15,7 @@ GITIGNORE_TEMPLATE = ".gitignore.jinja"
 INTERNAL_TEMPLATE_DIRS = {"profiles", "ci"}
 
 
-def scaffold_project(template="basic", force=False, verbose=False):
+def scaffold_project(template="basic", force=False, verbose=False, target_dir=None):
     """
     Create the project structure by copying the templates included in Rocketdoo
     to the user's current directory.
@@ -28,8 +28,7 @@ def scaffold_project(template="basic", force=False, verbose=False):
         click.echo("❌ The templates folder was not found inside the package.")
         return
 
-    # Target directory = where the user is currently located
-    target_dir = Path.cwd()
+    target_dir = Path(target_dir) if target_dir else Path.cwd()
 
     if verbose:
         click.echo(f"📂 Copying templates from: {templates_dir}")

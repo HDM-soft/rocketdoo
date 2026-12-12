@@ -1,8 +1,9 @@
 from pathlib import Path
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
 from rocketdoo.core.mailpit import disable, enable, status
+from rocketdoo.gui.api.workspace import project_root
 
 router = APIRouter()
 
@@ -23,23 +24,23 @@ def _reported(report: dict) -> dict:
 
 
 @router.get("/status")
-def mail_status():
-    return status()
+def mail_status(root: Path = Depends(project_root)):
+    return status(root)
 
 
 @router.post("/on")
-def mail_on():
+def mail_on(root: Path = Depends(project_root)):
     try:
-        report = enable(Path.cwd())
+        report = enable(root)
     except Exception as e:
         return {"ok": False, "error": str(e)}
     return _reported(report)
 
 
 @router.post("/off")
-def mail_off():
+def mail_off(root: Path = Depends(project_root)):
     try:
-        report = disable(Path.cwd())
+        report = disable(root)
     except Exception as e:
         return {"ok": False, "error": str(e)}
     return _reported(report)

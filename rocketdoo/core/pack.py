@@ -443,7 +443,7 @@ def pack(
 
     project_info = get_project_info(root)
     project_name = project_info.project_name or root.name
-    compose_data = read_docker_compose(root)
+    compose_data = read_docker_compose(root) or {}
     report(f"Project detected: {project_name}")
     report(f"Odoo: {project_info.odoo_version or 'unknown'} ({project_info.odoo_edition})")
 
