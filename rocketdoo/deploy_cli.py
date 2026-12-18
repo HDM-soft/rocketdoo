@@ -51,23 +51,11 @@ def deploy(ctx):
     pass
 
 
-@deploy.command(name="init")
-@click.option("--force", "-f", is_flag=True, help="Overwrite existing deploy.yaml")
-@click.pass_context
-def deploy_init(ctx, force):
-    """
-    Initialize deployment configuration
-
-    Creates deploy.yaml with interactive wizard
-    """
-    from rocketdoo.core.deploy.config_manager import DeployConfigManager
+def _require_project_root(project_path: Path) -> None:
     from rocketdoo.core.project_info import project_exists
 
-    project_path = Path.cwd()
-
-    # Both wizards write credentials under .rkd/. Run one directory too deep
-    # and they land somewhere the generated .gitignore does not cover and
-    # `rkd pack` used to ship (#246): refuse rather than scatter them.
+    # What these commands write under .rkd/ holds credentials: one directory
+    # too deep it lands where the generated .gitignore does not cover (#246).
     if not project_exists(project_path):
         console.print("\n[red]No Rocketdoo project in this directory.[/red]")
         console.print(f"[dim]{project_path} has no Dockerfile and docker-compose.yaml next to each other.[/dim]")
@@ -77,14 +65,62 @@ def deploy_init(ctx, force):
         # as if a configuration had been written.
         raise SystemExit(1)
 
+
+def _print_targets(targets: dict) -> None:
+    table = Table(show_header=True, box=box.ROUNDED, padding=(0, 1), expand=True)
+    table.add_column("Status", justify="center", width=6)
+    table.add_column("Target Name", style="cyan bold")
+    table.add_column("Type", style="green")
+    table.add_column("Destination", style="yellow")
+
+    for target_name, target_config in targets.items():
+        enabled = target_config.get("enabled", True)
+        status = "✓" if enabled else "○"
+        status_style = "green" if enabled else "dim"
+
+        target_type = target_config.get("type", "unknown")
+
+        if target_type == "vps":
+            conn = target_config.get("connection", {})
+            destination = f"{conn.get('user')}@{conn.get('host')}"
+        elif target_type == "odoo-sh":
+            odoo_sh = target_config.get("odoo_sh", {})
+            destination = f"{odoo_sh.get('project_id')} ({odoo_sh.get('branch')})"
+        else:
+            destination = "unknown"
+
+        table.add_row(f"[{status_style}]{status}[/{status_style}]", target_name, target_type, destination)
+
+    console.print()
+    console.print(table)
+    console.print()
+
+
+@deploy.command(name="init")
+@click.option("--force", "-f", is_flag=True, help="Start from scratch: discard the existing deploy.yaml")
+@click.pass_context
+def deploy_init(ctx, force):
+    """
+    Add deployment targets to deploy.yaml
+
+    Creates deploy.yaml if missing; otherwise keeps the existing targets
+    """
+    from rocketdoo.core.deploy.config_manager import DeployConfigManager
+
+    project_path = Path.cwd()
+    _require_project_root(project_path)
+
     config_manager = DeployConfigManager(project_path)
 
-    # Check if config already exists
     if config_manager.config_exists() and not force:
-        console.print("\n[yellow]⚠️  deploy.yaml already exists![/yellow]")
-        if not Confirm.ask("Do you want to overwrite it?", default=False):
-            console.print("[dim]Cancelled[/dim]\n")
-            return
+        try:
+            targets = config_manager.load().get("targets") or {}
+        except ValueError as exc:
+            console.print(f"\n[red]{escape(str(exc))}[/red]\n")
+            raise SystemExit(1)
+        if targets:
+            console.print("\n[bold]Current targets:[/bold]")
+            _print_targets(targets)
 
     console.print()
     console.print(
@@ -98,14 +134,50 @@ def deploy_init(ctx, force):
     console.print()
 
     try:
-        config_manager.interactive_setup()
-        console.print("\n[green]✅ Deploy configuration created successfully![/green]")
+        config_manager.interactive_setup(fresh=force)
+        console.print("\n[green]✅ Deploy configuration saved![/green]")
         console.print(f"[dim]📄 Configuration saved to: {config_manager.config_path}[/dim]\n")
 
     except KeyboardInterrupt:
         console.print("\n[yellow]⚠️  Setup cancelled[/yellow]\n")
     except Exception as e:
         console.print(f"\n[red]❌ Error creating configuration: {e}[/red]\n")
+
+
+@deploy.command(name="remove")
+@click.option("--target", "-t", required=True, help="Target name to remove from deploy.yaml")
+@click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt")
+@click.pass_context
+def deploy_remove(ctx, target, yes):
+    """
+    Remove a deployment target
+
+    Deletes it from deploy.yaml and its stored password; the server is not touched
+    """
+    from rocketdoo.core.deploy.config_manager import DeployConfigManager
+
+    project_path = Path.cwd()
+    _require_project_root(project_path)
+
+    config_manager = DeployConfigManager(project_path)
+    if not config_manager.config_exists():
+        console.print("\n[red]No deploy.yaml found. Run 'rkd deploy init' first.[/red]\n")
+        raise SystemExit(1)
+
+    if not yes and not Confirm.ask(f"Remove target '{target}' from deploy.yaml?", default=False):
+        console.print("[dim]Cancelled[/dim]\n")
+        raise SystemExit(1)
+
+    try:
+        secret_removed = config_manager.remove_target(target)
+    except ValueError as exc:
+        console.print(f"\n[red]{escape(str(exc))}[/red]\n")
+        raise SystemExit(1)
+
+    console.print(f"\n[green]✓[/green] Target '{escape(target)}' removed")
+    if secret_removed:
+        console.print("[dim]Stored password deleted[/dim]")
+    console.print()
 
 
 @deploy.command(name="list-modules")
@@ -244,36 +316,7 @@ def deploy_config(ctx, edit):
         console.print("\n[yellow]⚠️  No deployment targets configured[/yellow]\n")
         return
 
-    table = Table(show_header=True, box=box.ROUNDED, padding=(0, 1), expand=True)
-    table.add_column("Status", justify="center", width=6)
-    table.add_column("Target Name", style="cyan bold")
-    table.add_column("Type", style="green")
-    table.add_column("Destination", style="yellow")
-
-    for target_name, target_config in targets.items():
-        # Status
-        enabled = target_config.get("enabled", True)
-        status = "✓" if enabled else "○"
-        status_style = "green" if enabled else "dim"
-
-        # Type
-        target_type = target_config.get("type", "unknown")
-
-        # Destination
-        if target_type == "vps":
-            conn = target_config.get("connection", {})
-            destination = f"{conn.get('user')}@{conn.get('host')}"
-        elif target_type == "odoo-sh":
-            odoo_sh = target_config.get("odoo_sh", {})
-            destination = f"{odoo_sh.get('project_id')} ({odoo_sh.get('branch')})"
-        else:
-            destination = "unknown"
-
-        table.add_row(f"[{status_style}]{status}[/{status_style}]", target_name, target_type, destination)
-
-    console.print()
-    console.print(table)
-    console.print()
+    _print_targets(targets)
 
 
 @deploy.command(name="targets")
@@ -546,4 +589,4 @@ def validate_modules(ctx, path):
 
 
 # Export commands for use in main CLI
-__all__ = ["deploy", "deploy_init", "list_modules", "deploy_config", "deploy_run", "validate_modules"]
+__all__ = ["deploy", "deploy_init", "deploy_remove", "list_modules", "deploy_config", "deploy_run", "validate_modules"]

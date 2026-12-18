@@ -3,6 +3,8 @@ RocketDoo Deploy - Configuration Manager
 Manages deployment configuration (deploy.yaml)
 """
 
+import copy
+import re
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -11,9 +13,10 @@ import yaml
 from pydantic import ValidationError
 from questionary import Style
 from rich.console import Console
-from rich.prompt import Confirm, Prompt
+from rich.markup import escape
+from rich.prompt import Confirm, IntPrompt, Prompt
 
-from rocketdoo.core.models import DeployConfig
+from rocketdoo.core.models import DeployConfig, DeployTarget
 from rocketdoo.core.ssh_manager import list_private_keys
 
 console = Console()
@@ -41,6 +44,47 @@ def _readable_errors(exc: ValidationError) -> List[str]:
         location = ".".join(str(part) for part in error["loc"]) or "config"
         messages.append(f"{location}: {error['msg']}")
     return messages
+
+
+TARGET_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def with_target(config: Dict, name: str, target: Dict, *, replace: bool = False) -> Dict:
+    """Copy of `config` with `target` added (or replaced) under `name`; everything else untouched."""
+    if not TARGET_NAME_RE.fullmatch(name):
+        raise ValueError(f"Invalid target name '{name}': use letters, digits, '-' or '_'")
+    targets = config.get("targets") or {}
+    if name in targets and not replace:
+        raise ValueError(f"Target '{name}' already exists")
+    try:
+        errors = DeployTarget.model_validate(target).validation_errors(name)
+    except ValidationError as exc:
+        errors = _readable_errors(exc)
+    if errors:
+        raise ValueError("; ".join(errors))
+    result = copy.deepcopy(config)
+    result["targets"] = {**copy.deepcopy(targets), name: copy.deepcopy(target)}
+    try:
+        DeployConfig.model_validate(result)
+    except ValidationError as exc:
+        raise ValueError("; ".join(_readable_errors(exc)))
+    return result
+
+
+def without_target(config: Dict, name: str) -> Dict:
+    """Copy of `config` without the target `name`; refuses to remove the last one."""
+    targets = config.get("targets") or {}
+    if name not in targets:
+        raise ValueError(f"Target '{name}' not found")
+    if len(targets) == 1:
+        raise ValueError(f"Cannot remove '{name}': it is the only target. Run 'rkd deploy init --force' to start over")
+    result = copy.deepcopy(config)
+    del result["targets"][name]
+    return result
+
+
+def _int_or(value, default: int) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else default
 
 
 class DeployConfigManager:
@@ -138,52 +182,46 @@ class DeployConfigManager:
             "logging": {"level": "INFO", "file": ".rkd/deploy.log", "console": True},
         }
 
-    def interactive_setup(self):
-        """Interactive wizard to configure deploy.yaml"""
+    def interactive_setup(self, fresh: bool = False):
+        """Interactive wizard: adds targets to deploy.yaml; `fresh` starts from scratch."""
         console.print("[bold cyan]🚀 Deploy Configuration Wizard[/bold cyan]\n")
 
-        # Load existing config or create new
-        if self.config_exists():
+        if fresh or not self.config_exists():
+            config = self.get_default_config()
+        else:
             config = self.load()
             console.print("[dim]Loading existing configuration...[/dim]\n")
-        else:
-            config = self.get_default_config()
+        modules = config.setdefault("modules", {})
+        config["targets"] = config.get("targets") or {}
 
-        # Module configuration
         console.print("[bold]📦 Module Configuration[/bold]")
 
-        auto_detect = Confirm.ask(
-            "Auto-detect all modules in addons directory?", default=config["modules"].get("auto_detect", True)
+        modules["auto_detect"] = Confirm.ask(
+            "Auto-detect all modules in addons directory?", default=modules.get("auto_detect", True)
         )
-        config["modules"]["auto_detect"] = auto_detect
-
-        addons_path = Prompt.ask("Addons directory path", default=config["modules"].get("base_path", "addons"))
-        config["modules"]["base_path"] = addons_path
+        modules["base_path"] = Prompt.ask("Addons directory path", default=modules.get("base_path", "addons"))
 
         console.print()
 
-        # Configure targets
         console.print("[bold]🎯 Deployment Targets[/bold]")
         console.print("[dim]Configure servers where you'll deploy your modules[/dim]\n")
 
-        if "targets" not in config:
-            config["targets"] = {}
-
         while True:
-            add_target = Confirm.ask("Add a deployment target?", default=True)
-            if not add_target:
+            if not Confirm.ask("Add a deployment target?", default=True):
                 break
 
-            target_config = self._configure_target()
+            target_config = self._configure_target(set(config["targets"]))
             if target_config:
-                target_name, target_data = target_config
-                config["targets"][target_name] = target_data
-                console.print(f"[green]✓[/green] Target '{target_name}' added\n")
+                target_name, target_data, replace = target_config
+                try:
+                    config = with_target(config, target_name, target_data, replace=replace)
+                    console.print(f"[green]✓[/green] Target '{target_name}' added\n")
+                except ValueError as exc:
+                    console.print(f"[red]✗ {escape(str(exc))}[/red]\n")
 
             if not Confirm.ask("Add another target?", default=False):
                 break
 
-        # Backup configuration
         console.print()
         console.print("[bold]💾 Backup Configuration[/bold]")
 
@@ -191,46 +229,56 @@ class DeployConfigManager:
             "Enable automatic backup before deploy?", default=config.get("backup", {}).get("enabled", True)
         )
 
+        backup = config.get("backup") or {}
+        backup["enabled"] = backup_enabled
         if backup_enabled:
-            keep_last = Prompt.ask("How many backups to keep?", default=str(config.get("backup", {}).get("keep_last", 3)))
-            config["backup"] = {
-                "enabled": True,
-                "keep_last": int(keep_last),
-                "path": config.get("backup", {}).get("path", ".rkd/deploy_backups"),
-            }
-        else:
-            config["backup"] = {"enabled": False}
+            backup["keep_last"] = IntPrompt.ask("How many backups to keep?", default=_int_or(backup.get("keep_last"), 3))
+            backup.setdefault("path", ".rkd/deploy_backups")
+        config["backup"] = backup
 
-        # Validations
         console.print()
         console.print("[bold]🔍 Validation Configuration[/bold]")
 
-        validations = {}
-        validations["check_manifest"] = Confirm.ask("Validate __manifest__.py files?", default=True)
-        validations["check_python_syntax"] = Confirm.ask("Check Python syntax?", default=True)
-        validations["check_xml_syntax"] = Confirm.ask("Check XML syntax?", default=True)
-
+        validations = config.get("validations") or {}
+        for key, question in (
+            ("check_manifest", "Validate __manifest__.py files?"),
+            ("check_python_syntax", "Check Python syntax?"),
+            ("check_xml_syntax", "Check XML syntax?"),
+        ):
+            validations[key] = Confirm.ask(question, default=validations.get(key, True))
         config["validations"] = validations
 
-        # Save configuration
         console.print()
         self.save(config)
 
         console.print(f"[green]✓[/green] Configuration saved to: [cyan]{self.config_path}[/cyan]")
 
-    def _configure_target(self) -> Optional[tuple]:
+    @staticmethod
+    def _ask_target_name(existing: set) -> tuple:
+        """Asks for a valid target name; returns (name, replace)."""
+        default = next((n for n in ("production", "staging") if n not in existing), None)
+        extra = {"default": default} if default else {}
+        while True:
+            name = Prompt.ask("[bold]Target name[/bold]", **extra).strip()
+            if not TARGET_NAME_RE.fullmatch(name):
+                console.print("[red]Use letters, digits, '-' or '_'.[/red]")
+                continue
+            if name not in existing:
+                return name, False
+            if Confirm.ask(f"Target '{name}' already exists. Reconfigure it?", default=False):
+                return name, True
+
+    def _configure_target(self, existing: Optional[set] = None) -> Optional[tuple]:
         """
         Configures a deployment target interactively
 
         Returns:
-            Tuple (target_name, configuration) or None if cancelled
+            Tuple (target_name, configuration, replace) or None if cancelled
         """
         console.print()
 
-        # Target name
-        target_name = Prompt.ask("[bold]Target name[/bold]", default="production")
+        target_name, replace = self._ask_target_name(existing or set())
 
-        # Target type
         target_type = questionary.select(
             "Deployment type:",
             choices=[
@@ -245,11 +293,10 @@ class DeployConfigManager:
             return None
 
         if target_type in ["vps_docker", "vps_native"]:
-            return self._configure_vps_target(target_name, target_type)
-        elif target_type == "odoo-sh":
-            return self._configure_odoo_sh_target(target_name)
-
-        return None
+            name, data = self._configure_vps_target(target_name, target_type)
+        else:
+            name, data = self._configure_odoo_sh_target(target_name)
+        return name, data, replace
 
     def _configure_vps_target(self, target_name: str, target_type: str) -> tuple:
         """
@@ -384,31 +431,21 @@ class DeployConfigManager:
 
         return (target_name, config)
 
-    def add_target(self, target_name: str, target_config: Dict):
-        """
-        Adds a new target to configuration
+    def add_target(self, target_name: str, target_config: Dict, *, replace: bool = False):
+        """Adds a target, keeping the existing ones; creates the file if missing."""
+        config = self.load() if self.config_exists() else self.get_default_config()
+        self.save(with_target(config, target_name, target_config, replace=replace))
 
-        Args:
-            target_name: Name of the target
-            target_config: Target configuration
-        """
-        config = self.load()
-        config["targets"][target_name] = target_config
-        self.save(config)
-
-    def remove_target(self, target_name: str):
-        """
-        Removes a target from configuration
-
-        Args:
-            target_name: Name of the target to remove
-        """
-        config = self.load()
-        if target_name in config.get("targets", {}):
-            del config["targets"][target_name]
-            self.save(config)
-        else:
-            raise ValueError(f"Target '{target_name}' not found")
+    def remove_target(self, target_name: str) -> bool:
+        """Removes a target and its stored password; returns whether a password file was deleted."""
+        self.save(without_target(self.load(), target_name))
+        if not TARGET_NAME_RE.fullmatch(target_name):
+            return False
+        secret = self.config_dir / "secrets" / f"vps_{target_name}.env"
+        if secret.exists():
+            secret.unlink()
+            return True
+        return False
 
     def get_target(self, target_name: str) -> Optional[Dict]:
         """
