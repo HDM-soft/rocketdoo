@@ -452,9 +452,9 @@ class TestPublishAndSetupRoutes:
         assert client.post("/api/deploy/validate", params=params).json()["total"] == 1
         assert client.post("/api/deploy/validate", params={"project": str(two_projects.a)}).json()["total"] == 0
 
-    def test_deploy_init_writes_in_the_requested_project(self, two_projects):
-        body = {"host": "h", "user": "u", "ssh_key": "/k"}
-        response = two_projects.client.post("/api/deploy/init", params=self.params(two_projects), json=body)
+    def test_deploy_add_target_writes_in_the_requested_project(self, two_projects):
+        body = {"target_name": "production", "host": "h", "user": "u", "ssh_key": "/k"}
+        response = two_projects.client.post("/api/deploy/targets", params=self.params(two_projects), json=body)
         assert response.json()["ok"] is True
         assert (two_projects.b / ".rkd" / "deploy.yaml").exists()
         assert not (two_projects.a / ".rkd" / "deploy.yaml").exists()
@@ -1113,7 +1113,9 @@ def test_every_project_route_refuses_a_request_without_a_project(two_projects):
             continue
         method = sorted(operations)[0]
         url = path.replace("{env}", "stage").replace("{name}", "x").replace("{action}", "start")
-        response = getattr(two_projects.client, method)(f"{url}?project=", **({"json": {}} if method != "get" else {}))
+        response = getattr(two_projects.client, method)(
+            f"{url}?project=", **({"json": {}} if method not in ("get", "delete") else {})
+        )
         assert response.status_code == 404, f"{method} {path} answered {response.status_code}"
         checked += 1
     assert checked > 25

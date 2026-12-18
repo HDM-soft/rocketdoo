@@ -3,12 +3,13 @@ GUI API — Module deployment (rkd deploy group).
 """
 
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from rocketdoo.core import history
-from rocketdoo.core.models import DeployConfig
+from rocketdoo.core.deploy.config_manager import DeployConfigManager
 from rocketdoo.core.ssh_manager import env_ref_name, resolve_env_ref
 from rocketdoo.gui.api.instances import CLI_COMMAND
 from rocketdoo.gui.api.workspace import project_root
@@ -64,62 +65,43 @@ def get_targets(root: Path = Depends(project_root)):
         return {"targets": [], "error": str(e)}
 
 
-class DeployInitRequest(BaseModel):
-    target_name: str = "production"
-    target_type: str = "vps"
-    host: str = ""
+class DeployTargetRequest(BaseModel):
+    target_name: str
+    host: str
     user: str = "ubuntu"
     ssh_port: int = 22
-    ssh_key: str = ""
-    deployment_type: str = "docker"
-    force: bool = False
+    ssh_key: str
+    deployment_type: Literal["docker", "native"] = "docker"
 
 
-@router.post("/init")
-def deploy_init(body: DeployInitRequest, root: Path = Depends(project_root)):
-    """Create or overwrite .rkd/deploy.yaml with the provided target config."""
-    import yaml
-
-    p = _deploy_yaml_path(root)
-    if p.exists() and not body.force:
-        return {"ok": False, "error": "deploy.yaml already exists. Use force=true to overwrite."}
+@router.post("/targets")
+def add_target(body: DeployTargetRequest, root: Path = Depends(project_root)):
+    """Add a VPS target to deploy.yaml, creating the file if needed; never replaces one."""
+    if not body.ssh_key.strip():
+        return {"ok": False, "error": "An SSH key is required: the GUI has no password field"}
+    target = {
+        "type": "vps",
+        "enabled": True,
+        "connection": {"host": body.host, "user": body.user, "port": body.ssh_port, "ssh_key": body.ssh_key},
+        "deployment_type": body.deployment_type,
+    }
     try:
-        config = {
-            "modules": {
-                "auto_detect": True,
-                "base_path": "addons",
-                "exclude_patterns": ["__pycache__", "*.pyc", ".git"],
-            },
-            "targets": {
-                body.target_name: {
-                    "type": body.target_type,
-                    "connection": {
-                        "host": body.host,
-                        "user": body.user,
-                        "port": body.ssh_port,
-                        "ssh_key": body.ssh_key,
-                    },
-                    "deployment_type": body.deployment_type,
-                }
-            },
-            "backup": {"enabled": True, "keep_last": 3, "path": ".rkd/deploy_backups"},
-            "validations": {"check_manifest": True, "check_python_syntax": True},
-            "logging": {"level": "INFO", "file": ".rkd/deploy.log", "console": True},
-        }
-        # Validate before writing: an unusable deploy.yaml saved here would
-        # only surface later, at deploy time.
-        parsed = DeployConfig.model_validate(config)
-        errors = parsed.validation_errors()
-        if errors:
-            return {"ok": False, "error": "; ".join(errors)}
-
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(yaml.dump(config, default_flow_style=False, sort_keys=False, allow_unicode=True))
-        return {"ok": True}
-    except ValidationError as e:
-        return {"ok": False, "error": "; ".join(f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}" for err in e.errors())}
-    except Exception as e:
+        DeployConfigManager(root).add_target(body.target_name, target)
+    except (ValueError, FileNotFoundError) as e:
         return {"ok": False, "error": str(e)}
+    return {"ok": True, "target": body.target_name}
+
+
+@router.delete("/targets/{name}")
+def remove_target(name: str, root: Path = Depends(project_root)):
+    """Remove a target and its stored password; the server is not touched."""
+    try:
+        secret_removed = DeployConfigManager(root).remove_target(name)
+    except FileNotFoundError:
+        return {"ok": False, "error": "deploy.yaml not found"}
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": True, "secret_removed": secret_removed}
 
 
 def _failed(reason: str) -> dict:

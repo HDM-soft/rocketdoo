@@ -815,20 +815,84 @@ class TestTheGuiDoesNotWriteCredentialsOutsideAProject:
         assert response.status_code == 404
         assert not (project_dir / ".rkd").exists(), "a generated admin_passwd was left outside a project"
 
-    def test_deploy_init_refuses(self, bare_client, project_dir):
-        payload = {
-            "targets": {
-                "production": {
-                    "type": "vps",
-                    "connection": {"host": "h", "user": "u", "ssh_key": "~/.ssh/id_rsa"},
-                }
-            }
-        }
+    def test_deploy_add_target_refuses(self, bare_client, project_dir):
+        body = {"target_name": "production", "host": "h", "ssh_key": "~/.ssh/id_rsa"}
 
-        response = bare_client.post("/api/deploy/init", json=payload)
-
-        assert response.status_code == 404
+        assert bare_client.post("/api/deploy/targets", json=body).status_code == 404
         assert not (project_dir / ".rkd").exists()
+
+    def test_deploy_remove_target_refuses(self, bare_client, project_dir):
+        assert bare_client.delete("/api/deploy/targets/x").status_code == 404
+        assert not (project_dir / ".rkd").exists()
+
+
+class TestDeployTargets:
+    BODY = {"target_name": "stage", "host": "h", "user": "u", "ssh_key": "~/.ssh/id_rsa"}
+
+    @pytest.fixture(autouse=True)
+    def _inside_a_project(self, project_dir):
+        (project_dir / "Dockerfile").write_text("FROM odoo:18.0\n")
+        (project_dir / "docker-compose.yaml").write_text("services: {}\n")
+
+    @staticmethod
+    def _load(project_dir):
+        import yaml
+
+        return yaml.safe_load((project_dir / ".rkd" / "deploy.yaml").read_text())
+
+    def test_creates_the_file_when_missing(self, client, project_dir):
+        from rocketdoo.core.models import DeployConfig
+
+        assert client.post("/api/deploy/targets", json=self.BODY).json() == {"ok": True, "target": "stage"}
+        assert DeployConfig.model_validate(self._load(project_dir)).validation_errors() == []
+
+    def test_adds_keeping_existing_target_and_sections(self, client, project_dir):
+        client.post("/api/deploy/targets", json={**self.BODY, "target_name": "production"})
+        before = self._load(project_dir)
+        assert client.post("/api/deploy/targets", json=self.BODY).json()["ok"] is True
+        after = self._load(project_dir)
+        assert after["targets"]["production"] == before["targets"]["production"]
+        assert after["backup"] == before["backup"]
+
+    def test_duplicate_is_rejected(self, client):
+        client.post("/api/deploy/targets", json=self.BODY)
+        assert client.post("/api/deploy/targets", json=self.BODY).json()["ok"] is False
+
+    def test_empty_ssh_key_is_rejected(self, client):
+        assert client.post("/api/deploy/targets", json={**self.BODY, "ssh_key": ""}).json()["ok"] is False
+
+    @pytest.mark.parametrize("name", ["a b", "x\n"])
+    def test_invalid_name_is_rejected(self, client, name):
+        assert client.post("/api/deploy/targets", json={**self.BODY, "target_name": name}).json()["ok"] is False
+
+    def test_deployment_type_outside_the_set_is_422(self, client):
+        assert client.post("/api/deploy/targets", json={**self.BODY, "deployment_type": "x"}).status_code == 422
+
+    def test_delete_removes_and_reports_secret(self, client, project_dir):
+        client.post("/api/deploy/targets", json={**self.BODY, "target_name": "production"})
+        client.post("/api/deploy/targets", json=self.BODY)
+        secrets = project_dir / ".rkd" / "secrets"
+        secrets.mkdir()
+        (secrets / "vps_stage.env").write_text("x")
+
+        assert client.delete("/api/deploy/targets/stage").json() == {"ok": True, "secret_removed": True}
+        assert list(self._load(project_dir)["targets"]) == ["production"]
+
+    def test_delete_without_secret(self, client):
+        client.post("/api/deploy/targets", json={**self.BODY, "target_name": "production"})
+        client.post("/api/deploy/targets", json=self.BODY)
+        assert client.delete("/api/deploy/targets/stage").json()["secret_removed"] is False
+
+    def test_delete_the_only_target_fails(self, client):
+        client.post("/api/deploy/targets", json=self.BODY)
+        assert client.delete("/api/deploy/targets/stage").json()["ok"] is False
+
+    def test_delete_without_file_fails(self, client):
+        assert client.delete("/api/deploy/targets/stage").json() == {"ok": False, "error": "deploy.yaml not found"}
+
+    def test_the_old_init_endpoint_is_gone(self, client):
+        response = client.post("/api/deploy/init", json=self.BODY)
+        assert response.status_code in (404, 405)
 
 
 class TestInstancesRoundTrip:

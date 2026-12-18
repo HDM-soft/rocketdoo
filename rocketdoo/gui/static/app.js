@@ -114,6 +114,9 @@ const api = {
   async post(p, b = {}, project = currentProject.value) {
     return (await request('POST', p, b, project)).json()
   },
+  async del(p, project = currentProject.value) {
+    return (await request('DELETE', p, null, project)).json()
+  },
   async patch(p, b = {}, project = currentProject.value) {
     return (await request('PATCH', p, b, project)).json()
   },
@@ -1797,8 +1800,8 @@ const Deploy = {
     const valBusy    = ref(false)
     const validation = ref(null)
     const output     = ref('')
-    const hasConfig  = ref(false)
-    const initForm   = ref({ target_name:'production', target_type:'vps', host:'', user:'ubuntu', ssh_port:22, ssh_key:'', deployment_type:'docker', force:false })
+    const initForm   = ref({ target_name:'', host:'', user:'ubuntu', ssh_port:22, ssh_key:'', deployment_type:'docker' })
+    const adding     = ref(false)
     const initBusy   = ref(false)
     const sshKeys    = ref([])
     const available  = ref([])
@@ -1815,11 +1818,17 @@ const Deploy = {
       catch (e) { notify(t('loadFailed'), 'err') }
     }
 
+    function defaultName() {
+      return ['production', 'staging'].find(n => !targets.value.some(x => x.name === n)) || ''
+    }
+    function openAdd() { initForm.value.target_name = defaultName(); adding.value = true }
+
     async function load() {
       busy.value = true
       try {
-        const [t,c,k] = await Promise.all([api.get('/deploy/targets'), api.get('/deploy/config'), api.get('/setup/ssh-keys')])
-        targets.value = t.targets||[]; hasConfig.value = c.exists; sshKeys.value = k.keys||[]
+        const [t,k] = await Promise.all([api.get('/deploy/targets'), api.get('/setup/ssh-keys')])
+        targets.value = t.targets||[]; sshKeys.value = k.keys||[]
+        if (!initForm.value.target_name) initForm.value.target_name = defaultName()
         if (!initForm.value.ssh_key && sshKeys.value.length) initForm.value.ssh_key = '~/.ssh/' + sshKeys.value[0]
       } catch { notify(t('loadFailed'),'err') }
       finally { busy.value = false }
@@ -1865,25 +1874,42 @@ const Deploy = {
       } catch(e) { notify(e.message,'err') }
       finally { valBusy.value = false }
     }
-    async function initDeploy() {
+    async function addTarget() {
       initBusy.value = true
       try {
-        const r = await api.post('/deploy/init', { ...initForm.value, ssh_port: Number(initForm.value.ssh_port) })
-        if (r.ok) { notify(t('deployYamlCreated')); await load() }
+        const name = initForm.value.target_name
+        const r = await api.post('/deploy/targets', { ...initForm.value, ssh_port: Number(initForm.value.ssh_port) })
+        if (r.ok) { notify(t('targetAdded', { target: name })); adding.value = false; initForm.value.target_name = ''; await load() }
         else notify(r.error||t('failed'),'err')
       } catch(e) { notify(e.message,'err') }
       finally { initBusy.value = false }
     }
+    async function removeTarget(name) {
+      const ok = await ask({
+        title: t('removeTargetTitle', { target: name }),
+        message: t('removeTargetConfirm', { target: name }),
+        confirm: t('removeTarget'),
+        danger: true,
+        typed: name,
+      })
+      if (!ok) return
+      try {
+        const r = await api.del('/deploy/targets/' + encodeURIComponent(name))
+        if (r.ok) { notify(t('targetRemoved', { target: name })); await load() }
+        else notify(r.error||t('failed'),'err')
+      } catch(e) { notify(e.message,'err') }
+    }
     onActivated(load)
     onUnmounted(() => window.removeEventListener('beforeunload', warnBeforeUnload))
-    return { targets, busy, depBusy, valBusy, validation, output, hasConfig, initForm, initBusy, sshKeys, load,
-             available, picking, selected, skipBackup, skipValidation, togglePicker, deployTarget, checkTarget, running, runUrl, onRunDone, closeRun, validate, initDeploy, I }
+    return { targets, busy, depBusy, valBusy, validation, output, initForm, initBusy, sshKeys, load,
+             available, picking, selected, skipBackup, skipValidation, togglePicker, deployTarget, checkTarget, running, runUrl, onRunDone, closeRun, validate, addTarget, removeTarget, adding, openAdd, I }
   },
   template: `
   <div class="page fade-in">
     <div class="page-header">
       <div><h2 class="page-title">{{ $t('deployTitle') }}</h2><div class="page-sub">{{ $t('deploySubtitle') }}</div></div>
       <div style="display:flex;gap:10px;">
+        <button v-if="targets.length && !adding" class="btn btn-primary" @click="openAdd">{{ $t('addTarget') }}</button>
         <button class="btn btn-ghost" @click="validate" :disabled="valBusy">
           <span v-html="valBusy?I.spin:I.check" :class="valBusy?'spin':''"></span> {{ $t('validateModules') }}
         </button>
@@ -1910,18 +1936,14 @@ const Deploy = {
     </div>
 
     <template v-else>
-      <div v-if="!hasConfig" class="card" style="max-width:600px;margin-bottom:20px;">
+      <div v-if="!targets.length || adding" class="card" style="max-width:600px;margin-bottom:20px;">
         <div style="font-size:14px;font-weight:700;color:var(--tx);margin-bottom:14px;display:flex;align-items:center;gap:8px;">
-          <span v-html="I.deploy" style="width:16px;height:16px;color:var(--lk);flex-shrink:0;"></span> {{ $t('createDeployConfig') }}
+          <span v-html="I.deploy" style="width:16px;height:16px;color:var(--lk);flex-shrink:0;"></span> {{ $t('addTargetTitle') }}
         </div>
-        <div style="font-size:12px;color:var(--mu);margin-bottom:14px;" v-html="$t('createDeployConfigDesc')"></div>
+        <div style="font-size:12px;color:var(--mu);margin-bottom:14px;" v-html="$t('addTargetDesc')"></div>
         <div style="display:grid;gap:11px;">
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-            <div><label style="font-size:12px;color:var(--mu);display:block;margin-bottom:4px;">{{ $t('targetNameLabel') }}</label>
-              <input v-model="initForm.target_name" class="input" :placeholder="$t('targetNamePlaceholder')" /></div>
-            <div><label style="font-size:12px;color:var(--mu);display:block;margin-bottom:4px;">{{ $t('type') }}</label>
-              <select v-model="initForm.target_type" class="input"><option value="vps">{{ $t('vpsOption') }}</option><option value="odoo-sh">{{ $t('odooShOption') }}</option></select></div>
-          </div>
+          <div><label style="font-size:12px;color:var(--mu);display:block;margin-bottom:4px;">{{ $t('targetNameLabel') }}</label>
+            <input v-model="initForm.target_name" class="input" :placeholder="$t('targetNamePlaceholder')" /></div>
           <div style="display:grid;grid-template-columns:1fr 80px;gap:10px;">
             <div><label style="font-size:12px;color:var(--mu);display:block;margin-bottom:4px;">{{ $t('hostIpLabel') }}</label>
               <input v-model="initForm.host" class="input" :placeholder="$t('hostIpPlaceholder')" /></div>
@@ -1944,20 +1966,15 @@ const Deploy = {
             <div style="font-size:11px;color:var(--mu);margin-top:5px;" v-html="$t('noSshKeysFoundHint')"></div></div>
         </div>
         <div style="margin-top:14px;border-top:1px solid var(--ln);padding-top:12px;">
-          <button @click="initDeploy" class="btn btn-primary" :disabled="initBusy">
+          <button @click="addTarget" class="btn btn-primary" :disabled="initBusy">
             <span v-html="initBusy?I.spin:I.play" :class="initBusy?'spin':''"></span>
-            {{ initBusy ? $t('creatingEllipsis') : $t('createDeployYaml') }}
+            {{ initBusy ? $t('creatingEllipsis') : $t('addTargetButton') }}
           </button>
+          <button v-if="adding" type="button" class="btn btn-ghost" style="margin-left:8px;" :disabled="initBusy" @click="adding = false">{{ $t('cancel') }}</button>
         </div>
       </div>
 
-      <div v-else-if="!targets.length" class="card empty" style="border-style:dashed;">
-        <div v-html="I.deploy"></div>
-        <h3>{{ $t('noDeployTargetsFound') }}</h3>
-        <p v-html="$t('addTargetsHint')"></p>
-      </div>
-
-      <div v-else style="display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px;margin-bottom:20px;">
+      <div v-if="targets.length" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px;margin-bottom:20px;">
         <div v-for="t in targets" :key="t.name" class="card" style="border-color:rgba(var(--br-rgb),0.3);">
           <div style="display:flex;align-items:center;gap:9px;margin-bottom:12px;">
             <span v-html="I.deploy" style="width:17px;height:17px;color:var(--lk);flex-shrink:0;"></span>
@@ -1977,6 +1994,8 @@ const Deploy = {
             <button type="button" class="btn btn-ghost btn-sm" :aria-expanded="picking===t.name" @click="togglePicker(t.name)">
               {{ $t('chooseModules') }}<template v-if="(selected[t.name]||[]).length"> ({{ selected[t.name].length }})</template>
             </button>
+            <button type="button" class="btn btn-ghost btn-sm" style="margin-left:auto;" :disabled="targets.length===1"
+                    :title="targets.length===1 ? $t('removeLastTargetHint') : ''" @click="removeTarget(t.name)">{{ $t('removeTarget') }}</button>
           </div>
           <div v-if="picking===t.name" style="margin-top:12px;display:grid;gap:6px;font-size:13px;">
             <div style="color:var(--mu);font-size:12px;">{{ $t('chooseModulesHint') }}</div>
