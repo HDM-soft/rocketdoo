@@ -1474,3 +1474,13 @@ def test_the_seed_selector_shows_a_translated_message_instead_of_the_docker_erro
         """:title="dbsError" style="color:var(--mu);font-size:11px;margin-left:82px;">{{ $t('startProjectToListDbs') }}"""
         in js
     )
+
+
+def test_deploy_component_adds_and_removes_targets():
+    app = (STATIC / "app.js").read_text(encoding="utf-8")
+    deploy = app[app.index("const Deploy = {") : app.index("const HistoryTab = {")]
+    remove = deploy[deploy.index("async function removeTarget") :]
+    assert "api.post('/deploy/targets'" in deploy
+    assert "api.del('/deploy/targets/'" in deploy
+    assert "danger: true" in remove and "typed: name" in remove
+    assert "'/deploy/init'" not in app
