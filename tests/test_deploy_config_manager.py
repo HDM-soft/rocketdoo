@@ -7,7 +7,7 @@ as a deployment against the wrong host or with half a connection block.
 import pytest
 import yaml
 
-from rocketdoo.core.deploy.config_manager import DeployConfigManager
+from rocketdoo.core.deploy.config_manager import DeployConfigManager, with_target, without_target
 
 
 @pytest.fixture
@@ -147,12 +147,93 @@ class TestTargets:
         assert configured.get_target("ghost") is None
 
     def test_remove_target_persists(self, configured):
+        configured.add_target("staging", ODOO_SH_TARGET)
         configured.remove_target("production")
-        assert configured.list_targets() == []
+        assert configured.list_targets() == ["staging"]
+
+    def test_add_keeps_existing_target_and_sections(self, configured):
+        before = configured.load()
+        configured.add_target("stage", VPS_TARGET)
+        after = configured.load()
+        assert after["targets"]["production"] == before["targets"]["production"]
+        assert {k: v for k, v in after.items() if k != "targets"} == {k: v for k, v in before.items() if k != "targets"}
+
+    def test_add_duplicate_fails_and_leaves_file(self, configured):
+        before = configured.load()
+        with pytest.raises(ValueError, match="already exists"):
+            configured.add_target("production", ODOO_SH_TARGET)
+        assert configured.load() == before
+
+    def test_add_with_replace_overwrites(self, configured):
+        configured.add_target("production", ODOO_SH_TARGET, replace=True)
+        assert configured.get_target("production") == ODOO_SH_TARGET
+
+    def test_add_without_file_creates_defaults(self, manager):
+        manager.add_target("production", VPS_TARGET)
+        assert manager.load()["backup"] == manager.get_default_config()["backup"]
+        assert manager.list_targets() == ["production"]
+
+    def test_remove_deletes_own_secret_only(self, configured):
+        configured.add_target("stage", VPS_TARGET)
+        secrets = configured.config_dir / "secrets"
+        secrets.mkdir()
+        (secrets / "vps_stage.env").write_text("x")
+        (secrets / "vps_production.env").write_text("x")
+        assert configured.remove_target("stage") is True
+        assert not (secrets / "vps_stage.env").exists()
+        assert (secrets / "vps_production.env").exists()
+
+    def test_remove_without_secret_returns_false(self, configured):
+        configured.add_target("stage", VPS_TARGET)
+        assert configured.remove_target("stage") is False
+
+    def test_remove_without_file_raises(self, manager):
+        with pytest.raises(FileNotFoundError):
+            manager.remove_target("x")
 
     def test_removing_an_unknown_target_raises(self, configured):
         with pytest.raises(ValueError, match="not found"):
             configured.remove_target("ghost")
+
+
+class TestTargetFunctions:
+    CONFIG = {"modules": {}, "backup": {"enabled": True}, "targets": {"production": VPS_TARGET}}
+
+    def test_with_target_does_not_mutate_input(self):
+        import copy
+
+        original = copy.deepcopy(self.CONFIG)
+        result = with_target(self.CONFIG, "stage", VPS_TARGET)
+        assert self.CONFIG == original
+        assert set(result["targets"]) == {"production", "stage"}
+
+    @pytest.mark.parametrize("name", ["", "../x", "a b", "a/b", "x\n"])
+    def test_invalid_names_rejected(self, name):
+        with pytest.raises(ValueError, match="Invalid target name"):
+            with_target(self.CONFIG, name, VPS_TARGET)
+
+    def test_invalid_target_rejected(self):
+        with pytest.raises(ValueError, match="connection"):
+            with_target(self.CONFIG, "stage", {"type": "vps"})
+
+    def test_invalid_sibling_does_not_block(self):
+        config = {"targets": {"bad": {"type": "vps"}}}
+        assert "stage" in with_target(config, "stage", VPS_TARGET)["targets"]
+
+    def test_none_targets_tolerated(self):
+        assert list(with_target({"targets": None}, "stage", VPS_TARGET)["targets"]) == ["stage"]
+
+    def test_without_target_keeps_others(self):
+        config = with_target(self.CONFIG, "stage", VPS_TARGET)
+        assert list(without_target(config, "stage")["targets"]) == ["production"]
+
+    def test_without_unknown_target_fails(self):
+        with pytest.raises(ValueError, match="not found"):
+            without_target(self.CONFIG, "ghost")
+
+    def test_without_last_target_names_force(self):
+        with pytest.raises(ValueError, match="deploy init --force"):
+            without_target(self.CONFIG, "production")
 
 
 class TestTemplates:
@@ -277,3 +358,74 @@ class TestConfiguredKeyReachesTheDeployer:
         monkeypatch.setattr(cm.questionary, "select", lambda *a, **k: type("Q", (), {"ask": lambda self: "hdmsoft"})())
 
         assert cm.DeployConfigManager._ask_ssh_key() == "~/.ssh/hdmsoft"
+
+
+class TestWizard:
+    @staticmethod
+    def _answers(monkeypatch, cm, prompts=(), confirms=()):
+        prompts, confirms = iter(prompts), iter(confirms)
+        monkeypatch.setattr(cm.Prompt, "ask", lambda *a, **k: next(prompts))
+        monkeypatch.setattr(cm.Confirm, "ask", lambda *a, **k: next(confirms))
+
+    def test_default_name_is_the_first_free(self, monkeypatch):
+        from rocketdoo.core.deploy import config_manager as cm
+
+        seen = []
+        monkeypatch.setattr(cm.Prompt, "ask", lambda *a, **k: seen.append(k) or "stage")
+        cm.DeployConfigManager._ask_target_name({"production"})
+        cm.DeployConfigManager._ask_target_name({"production", "staging"})
+        assert seen == [{"default": "staging"}, {}]
+
+    def test_invalid_name_is_asked_again(self, monkeypatch):
+        from rocketdoo.core.deploy import config_manager as cm
+
+        self._answers(monkeypatch, cm, prompts=["a b", "../x", "stage"])
+        assert cm.DeployConfigManager._ask_target_name(set()) == ("stage", False)
+
+    def test_existing_name_declined_asks_again(self, monkeypatch):
+        from rocketdoo.core.deploy import config_manager as cm
+
+        self._answers(monkeypatch, cm, prompts=["production", "stage"], confirms=[False])
+        assert cm.DeployConfigManager._ask_target_name({"production"}) == ("stage", False)
+
+    def test_existing_name_confirmed_replaces(self, monkeypatch):
+        from rocketdoo.core.deploy import config_manager as cm
+
+        self._answers(monkeypatch, cm, prompts=["production"], confirms=[True])
+        assert cm.DeployConfigManager._ask_target_name({"production"}) == ("production", True)
+
+    def test_validations_keep_saved_defaults_and_extra_keys(self, manager, monkeypatch):
+        from rocketdoo.core.deploy import config_manager as cm
+
+        config = manager.get_default_config()
+        config["targets"]["production"] = VPS_TARGET
+        config["validations"].update(check_manifest=False, run_tests=True)
+        manager.save(config)
+        monkeypatch.setattr(cm.Prompt, "ask", lambda *a, **k: k["default"])
+        monkeypatch.setattr(cm.IntPrompt, "ask", lambda *a, **k: k["default"])
+        monkeypatch.setattr(cm.Confirm, "ask", lambda msg, **k: False if msg.startswith("Add") else k["default"])
+
+        manager.interactive_setup()
+
+        saved = manager.load()
+        assert saved["validations"]["check_manifest"] is False
+        assert saved["validations"]["run_tests"] is True
+        assert "production" in saved["targets"]
+
+    def test_backup_keys_are_merged_not_replaced(self, manager, monkeypatch):
+        from rocketdoo.core.deploy import config_manager as cm
+
+        config = manager.get_default_config()
+        config["targets"]["production"] = VPS_TARGET
+        config["backup"] = {"enabled": True, "keep_last": 7, "path": "custom", "extra": 1}
+        manager.save(config)
+        monkeypatch.setattr(cm.Prompt, "ask", lambda *a, **k: k["default"])
+        monkeypatch.setattr(cm.IntPrompt, "ask", lambda *a, **k: k["default"])
+        monkeypatch.setattr(cm.Confirm, "ask", lambda msg, **k: False if msg.startswith("Add") else k["default"])
+
+        manager.interactive_setup()
+        assert manager.load()["backup"] == {"enabled": True, "keep_last": 7, "path": "custom", "extra": 1}
+
+        monkeypatch.setattr(cm.Confirm, "ask", lambda msg, **k: False)
+        manager.interactive_setup()
+        assert manager.load()["backup"] == {"enabled": False, "keep_last": 7, "path": "custom", "extra": 1}
