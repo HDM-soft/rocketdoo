@@ -1,8 +1,9 @@
 """
 RocketDoo Instance - Full Odoo instance deployment
-rkd instance init / deploy / status
+rkd instance init / deploy / import-db / health / logs / backup / status
 """
 
+import subprocess
 from pathlib import Path
 
 import click
@@ -61,6 +62,64 @@ def _confirm_import(env: str, label: str, remote_db: str, host: str) -> bool:
         console.print("[bold red]This replaces the data of PRODUCTION and cannot be undone.[/bold red]")
         return Prompt.ask("Type 'prod' to confirm") == "prod"
     return Confirm.ask(f"Replace the database of {env}?", default=False)
+
+
+def _load_env(env: str) -> dict:
+    """The configuration of one environment, or exit 1 saying why there is none."""
+    from rocketdoo.core.instance.config_manager import InstanceConfigManager
+
+    mgr = InstanceConfigManager(Path.cwd())
+    if not mgr.exists():
+        console.print("\n[red]No instance.yaml found. Run rkd instance init first.[/red]\n")
+        raise SystemExit(1)
+    try:
+        env_config = mgr.get_env(env)
+    except Exception as e:
+        console.print(f"\n[red]Error loading config: {e}[/red]\n")
+        raise SystemExit(1)
+    if not env_config:
+        console.print(f'\n[red]Environment "{env}" not found in instance.yaml.[/red]')
+        console.print("[dim]Run rkd instance init to add it.[/dim]\n")
+        raise SystemExit(1)
+    return env_config
+
+
+def _run_or_exit(action, interrupted: str = ""):
+    """Run `action` with the exit codes of #292: 130 on Ctrl-C, 1 on any error."""
+    try:
+        return action()
+    except KeyboardInterrupt:
+        console.print(f"\n[yellow]Cancelled. {interrupted}[/yellow]\n")
+        raise SystemExit(130)
+    except Exception as e:
+        console.print(f"\n[red]Error: {e}[/red]\n")
+        raise SystemExit(1)
+
+
+def _still_running(env: str) -> str:
+    return f"The remote process may still be running: check with rkd instance health --env {env} before retrying."
+
+
+def _deployer(env: str, cfg: dict):
+    from rocketdoo.core.instance.deployer_docker import DockerInstanceDeployer
+    from rocketdoo.core.instance.deployer_native import NativeInstanceDeployer
+
+    deployers = {"docker": DockerInstanceDeployer, "native": NativeInstanceDeployer}
+    dep_type = cfg.get("type", "docker")
+    if dep_type not in deployers:
+        console.print(f"\n[red]Unknown deployment type: {dep_type}[/red]\n")
+        raise SystemExit(1)
+    return deployers[dep_type](env, cfg, Path.cwd())
+
+
+def _health_checks(env: str, cfg: dict) -> list[dict]:
+    from rocketdoo.core.instance import health
+    from rocketdoo.core.instance.db_import import endpoint
+    from rocketdoo.core.instance.ssh_utils import resolve_auth
+
+    ep = endpoint(env, cfg)
+    auth = resolve_auth(cfg["vps"], env, Path.cwd())
+    return health.run(auth, cfg["vps"], ep, remote_path=cfg["remote_path"], domain=cfg.get("domain", ""))
 
 
 @click.group(name="instance")
@@ -370,8 +429,11 @@ def instance_deploy(env, dry_run, yes):
     help="Odoo database zip, pg_dump custom dump or .sql file",
 )
 @click.option("--dry-run", is_flag=True, help="Run the pre-flight and describe what would happen, changing nothing")
+@click.option(
+    "--backup", is_flag=True, help="Back up the current database of --env on the VPS first; no older backup is removed"
+)
 @click.option("--yes", "-y", is_flag=True, help="Skip confirmation prompt")
-def instance_import_db(env, from_env, file, dry_run, yes):
+def instance_import_db(env, from_env, file, dry_run, backup, yes):
     """Replace the database of an environment with another's or a backup.
 
     \b
@@ -381,6 +443,7 @@ def instance_import_db(env, from_env, file, dry_run, yes):
     \b
       rkd instance import-db --env stage --from-env prod
       rkd instance import-db --env prod --file backup.zip
+      rkd instance import-db --env stage --from-env prod --backup
     """
     if bool(from_env) == bool(file):
         raise click.UsageError("one of --from-env or --file is required, and they are mutually exclusive")
@@ -451,7 +514,9 @@ def instance_import_db(env, from_env, file, dry_run, yes):
             console.print(f"\n[red]Unknown deployment type: {dep_type}[/red]\n")
             raise SystemExit(1)
 
-        success = deployer.import_database(source_env=from_env or "", source_cfg=source_config, file=file, dry_run=dry_run)
+        success = deployer.import_database(
+            source_env=from_env or "", source_cfg=source_config, file=file, dry_run=dry_run, backup=backup
+        )
     except KeyboardInterrupt:
         console.print("\n[yellow]Import cancelled.[/yellow]\n")
         raise SystemExit(130)
@@ -598,8 +663,185 @@ def instance_traefik(env, traefik_dir, email):
         raise SystemExit(1)
 
 
+@instance.command(name="health")
+@click.option("--env", "-e", required=True, type=click.Choice(["stage", "prod"]), help="Environment to check")
+def instance_health(env):
+    """Check that a deployed instance works, reading only.
+
+    \b
+    Exits 1 when something does not work or the VPS does not answer; warnings
+    alone exit 0.
+    """
+    from rocketdoo.cli_output import print_checks
+    from rocketdoo.core.instance import preflight
+
+    cfg = _load_env(env)
+    checks = _run_or_exit(lambda: _health_checks(env, cfg))
+    print_checks(console, checks)
+    if preflight.blocking(checks):
+        console.print("\n[bold red]Problems found[/bold red]")
+        raise SystemExit(1)
+    console.print("\n[bold green]Healthy[/bold green]")
+
+
+@instance.command(name="logs")
+@click.option("--env", "-e", required=True, type=click.Choice(["stage", "prod"]), help="Environment whose logs to read")
+@click.option("--service", type=click.Choice(["odoo", "db"]), default="odoo", show_default=True, help="Which log")
+@click.option("--tail", "-n", type=click.IntRange(min=1), default=100, show_default=True, help="Lines to show")
+@click.option("--follow", "-f", is_flag=True, help="Keep printing new lines until Ctrl-C")
+def instance_logs(env, service, tail, follow):
+    """Show the logs of a deployed instance."""
+    from rocketdoo.cli_output import print_checks
+    from rocketdoo.core.instance import health, preflight
+    from rocketdoo.core.instance.db_import import endpoint
+    from rocketdoo.core.instance.ssh_utils import build_ssh_cmd, resolve_auth
+
+    cfg = _load_env(env)
+    ep = endpoint(env, cfg)
+    unsafe = preflight.blocking(preflight.target_checks([ep["db_user"], ep["db_name"]], [cfg["remote_path"]]))
+    if unsafe:
+        print_checks(console, unsafe)
+        raise SystemExit(1)
+
+    def stream() -> int:
+        vps = cfg["vps"]
+        auth = resolve_auth(vps, env, Path.cwd())
+        command = health.logs_command(ep, service, tail, follow)
+        cmd, environ = build_ssh_cmd(auth, vps.get("port", 22), vps["user"], vps["host"], command)
+        # Following a log has no timeout, so the client has to notice a server that went away.
+        position = cmd.index("ssh") + 1
+        cmd[position:position] = ["-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30"]
+        return subprocess.run(cmd, env=environ, stdin=subprocess.DEVNULL).returncode
+
+    if _run_or_exit(stream) != 0:
+        raise SystemExit(1)
+
+
+@instance.group(name="backup")
+def instance_backup():
+    """Back up and restore a deployed instance, on its own VPS."""
+
+
+@instance_backup.command(name="create")
+@click.option("--env", "-e", required=True, type=click.Choice(["stage", "prod"]), help="Environment to back up")
+@click.option("--keep", type=click.IntRange(min=1), default=3, show_default=True, help="Backups to keep")
+def instance_backup_create(env, keep):
+    """Back up the database and filestore of an environment."""
+    cfg = _load_env(env)
+    if not _run_or_exit(lambda: _deployer(env, cfg).create_backup(keep), _still_running(env)):
+        raise SystemExit(1)
+
+
+@instance_backup.command(name="list")
+@click.option("--env", "-e", required=True, type=click.Choice(["stage", "prod"]), help="Environment whose backups to list")
+def instance_backup_list(env):
+    """List the backups of an environment."""
+    cfg = _load_env(env)
+    found = _run_or_exit(lambda: _deployer(env, cfg).list_backups())
+    if found is None:
+        raise SystemExit(1)
+    if not found:
+        console.print(f"No backups for {env}.")
+        return
+    table = Table(box=box.ROUNDED)
+    for column in ("Id", "Date (UTC)", "Size", "Filestore"):
+        table.add_column(column)
+    for backup in found:
+        i = backup["id"]
+        table.add_row(
+            i,
+            f"{i[:4]}-{i[4:6]}-{i[6:8]} {i[9:11]}:{i[11:13]}:{i[13:15]}",
+            _human_size(backup["kb"] * 1024),
+            "yes" if backup["filestore"] else "no",
+        )
+    console.print(table)
+
+
+@instance_backup.command(name="restore")
+@click.option("--env", "-e", required=True, type=click.Choice(["stage", "prod"]), help="Environment to restore")
+@click.option("--backup", "backup_id", default=None, help="Backup id (default: the newest)")
+@click.option("--yes", "-y", is_flag=True, help="Skip confirmation prompt")
+def instance_backup_restore(env, backup_id, yes):
+    """Replace the database and filestore with a backup, exactly as they were.
+
+    \b
+    Nothing is neutralized and the backup is not removed. Odoo is stopped
+    during the restore and started again.
+    """
+    from rocketdoo.core.instance import backups
+
+    if backup_id is not None and not backups.ID.fullmatch(backup_id):
+        console.print("\n[red]Not a backup id: see rkd instance backup list.[/red]\n")
+        raise SystemExit(1)
+    cfg = _load_env(env)
+    deployer = _run_or_exit(lambda: _deployer(env, cfg))
+    found = _run_or_exit(deployer.list_backups)
+    if found is None:
+        raise SystemExit(1)
+    if not found:
+        console.print(f"No backups for {env}.")
+        raise SystemExit(1)
+    backup_id = backup_id or found[0]["id"]
+    if backup_id not in [backup["id"] for backup in found]:
+        console.print(f"\n[red]No backup {backup_id} on the VPS: see rkd instance backup list.[/red]\n")
+        raise SystemExit(1)
+
+    remote_db = cfg.get("db_name") or cfg.get("db_user") or f"odoo_{env}"
+    host = cfg.get("vps", {}).get("host", "?")
+    source_db = next((backup.get("db_name") for backup in found if backup["id"] == backup_id), "")
+    label = f"backup {backup_id}" + (f" (database {source_db})" if source_db and source_db != remote_db else "")
+    if not yes and not _run_or_exit(lambda: _confirm_import(env, label, remote_db, host)):
+        console.print("[dim]Cancelled.[/dim]\n")
+        raise SystemExit(1)
+    if not _run_or_exit(lambda: deployer.restore_backup(backup_id), _still_running(env)):
+        raise SystemExit(1)
+    console.print(f"\n[bold green]Restored {backup_id} into {env}[/bold green]")
+
+
+def _remote_status(environments: dict) -> bool:
+    """Print the health of each environment next to what was last deployed; False on any problem."""
+    from rocketdoo.cli_output import format_outcome, format_when, print_checks
+    from rocketdoo.core import history
+    from rocketdoo.core.instance import health
+
+    project_path = Path.cwd()
+    head = history.git_head(project_path)
+    last = history.latest(project_path)
+    table = Table(box=box.ROUNDED)
+    for column in ("Env", "Health", "Last deploy", "Deployed commit", "vs HEAD"):
+        table.add_column(column)
+    failed = []
+    healthy = True
+    for env, cfg in environments.items():
+        try:
+            checks = _health_checks(env, cfg)
+        except Exception as e:
+            checks = [{"name": "vps connection", "level": "block", "ok": False, "detail": str(e), "hint": ""}]
+        state = health.summary(checks)
+        healthy = healthy and state == "ok"
+        entry = last.get(("instance", env))
+        deployed = history.last_deploy(project_path, env, kind="instance", outcome="success")
+        commit = (deployed or {}).get("commit", "")
+        relation = "unknown" if not (commit and head) else "same" if commit == head else "differs"
+        table.add_row(
+            env.upper(),
+            f"[{'green' if state == 'ok' else 'red'}]{state}[/]",
+            f"{format_when(entry.get('started_at'))} {format_outcome(entry.get('outcome', ''))}" if entry else "—",
+            commit[:8] or "—",
+            relation,
+        )
+        failed.append((env, [check for check in checks if not check["ok"]]))
+    console.print(table)
+    for env, checks in failed:
+        if checks:
+            console.print(f"\n[bold]{env.upper()}[/bold]")
+            print_checks(console, checks)
+    return healthy
+
+
 @instance.command(name="status")
-def instance_status():
+@click.option("--remote", is_flag=True, help="Also connect to each VPS: health and what was last deployed")
+def instance_status(remote):
     """Show configuration status of all configured environments."""
     from rocketdoo.core.instance.config_manager import InstanceConfigManager
 
@@ -609,17 +851,23 @@ def instance_status():
     if not mgr.exists():
         console.print("\n[yellow]No instance.yaml found.[/yellow]")
         console.print("[dim]Run [cyan bold]rkd instance init[/cyan bold] to configure environments.[/dim]\n")
+        if remote:
+            raise SystemExit(1)
         return
 
     try:
         config = mgr.load()
     except Exception as e:
         console.print(f"\n[red]Error reading config: {e}[/red]\n")
+        if remote:
+            raise SystemExit(1)
         return
 
     environments = config.get("environments", {})
     if not environments:
         console.print("\n[yellow]No environments configured.[/yellow]\n")
+        if remote:
+            raise SystemExit(1)
         return
 
     table = Table(show_header=True, box=box.ROUNDED, padding=(0, 1), expand=True)
@@ -659,3 +907,5 @@ def instance_status():
     for env_name in environments:
         console.print(f"  [dim]Deploy {env_name}:[/dim] [cyan bold]rkd instance deploy --env {env_name}[/cyan bold]")
     console.print()
+    if remote and not _run_or_exit(lambda: _remote_status(environments)):
+        raise SystemExit(1)

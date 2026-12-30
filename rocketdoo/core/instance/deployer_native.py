@@ -15,17 +15,14 @@ Install flow:
   10. Verify Odoo answers
 """
 
-import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
-from rich.console import Console
-
-from rocketdoo.cli_output import print_checks
 from rocketdoo.core import addons_path as local_addons
 from rocketdoo.core.gitman_config import gitman_module_paths, gitman_ssh_hosts
 
 from . import preflight
+from .base import _ADMIN_PASSWORD_MARK, InstanceDeployer, console
 from .config_manager import (
     DEBIAN_PG_MAX_CONNECTIONS,
     LOG_LEVEL_BY_ENV,
@@ -35,15 +32,11 @@ from .config_manager import (
     db_maxconn,
     resources_for,
 )
-from .db_import import endpoint
 from .db_seed import SEEDED_MARK, native_restore_script, native_state_script
 from .enterprise import branch, clone_script
 from .gitman_remote import GITMAN_DIR, install_script
-from .secrets_store import ADMIN_LOGIN_PASSWD, ADMIN_PASSWD, PG_PASS, load, random_password, save
-from .seeding import record_run, run_import, seed, seed_dir
-from .ssh_utils import build_rsync_cmd, build_ssh_cmd, ensure_dirs_command, resolve_auth
-
-console = Console()
+from .secrets_store import ADMIN_PASSWD, PG_PASS, load, random_password, save
+from .ssh_utils import ensure_dirs_command
 
 # Odoo nightly repository base URL
 _NIGHTLY_KEY_URL = "https://nightly.odoo.com/odoo.key"
@@ -54,12 +47,8 @@ _NIGHTLY_DEB_URL = "https://nightly.odoo.com/{version}/nightly/deb/"
 _HTTP_PORT = 8069
 _HTTP_RETRIES = 45
 
-# Written once the admin user's password has been replaced, so a step
-# that failed is retried instead of skipped for good.
-_ADMIN_PASSWORD_MARK = "rkd.admin_password_set"
 
-
-class NativeInstanceDeployer:
+class NativeInstanceDeployer(InstanceDeployer):
     """
     Deploys Odoo natively (systemd service) on a Debian/Ubuntu VPS.
 
@@ -70,78 +59,28 @@ class NativeInstanceDeployer:
         /opt/odoo/gitman/           ← if use_gitman
     """
 
+    target_type = "native"
+    default_remote_path = NATIVE_ADDONS_PATH
+    _ssh_timeout = 300
+    _banner = "Native deploy {env} → {host}"
+    _preflight_text = "Pre-flight checks..."
+    _before_restore = "sudo systemctl stop odoo\n"
+
     def __init__(self, env: str, env_config: dict, project_path: Path):
-        self.env = env
-        self.cfg = env_config
-        self.project_path = Path(project_path)
-
-        vps = env_config["vps"]
-        self.host = vps["host"]
-        self.port = vps.get("port", 22)
-        self.user = vps["user"]
-        self.auth = resolve_auth(vps, env, project_path)
-
+        super().__init__(env, env_config, project_path)
         self.odoo_version = env_config.get("odoo_version", "17.0")
-        self.remote_addons = env_config.get("remote_path", NATIVE_ADDONS_PATH)
+        self.remote_addons = self.remote_path
         self.enterprise_path = "/opt/odoo/enterprise"
         self.odoo_conf_path = "/etc/odoo/odoo.conf"
         self.service_name = "odoo"
 
-        self.db_user = env_config.get("db_user") or f"odoo_{env}"
-        self.db_name = env_config.get("db_name") or self.db_user
-        self.seed_database = env_config.get("seed_database", "")
-        self.checks: list[dict] = []
-        self.step = ""
-        self._warnings: list[dict] = []
-
-    # ─── public API ──────────────────────────────────────────────────────────
-
-    def deploy(self, dry_run: bool = False) -> bool:
-        """Run full native deployment. Returns True on success."""
-        if dry_run:
-            return self._deploy(dry_run)
-        return record_run(self, "instance", "native", lambda: self._deploy(dry_run))
-
-    def _deploy(self, dry_run: bool) -> bool:
-        console.print(f"\n[bold cyan]Native deploy {self.env.upper()} → {self.host}[/bold cyan]\n")
-
-        self.step = "pre-flight"
-        if not self._preflight():
-            return False
-
-        try:
-            return self._run(dry_run)
-        finally:
-            self._repeat_warnings()
+    # ─── flow ────────────────────────────────────────────────────────────────
 
     def _run(self, dry_run: bool) -> bool:
         if dry_run:
             self._show_plan()
             return True
-
-        for label, fn in self._steps():
-            self.step = label
-            console.print(f"[dim]{label}...[/dim]")
-            if not fn():
-                console.print(f"[red]✗ Failed: {label}[/red]")
-                return False
-            console.print(f"[green]✓[/green] {label}")
-
-        return True
-
-    def _preflight(self) -> bool:
-        cfg = {**self.cfg, "remote_path": self.remote_addons, "db_user": self.db_user, "db_name": self.db_name}
-        console.print("[dim]Pre-flight checks...[/dim]")
-        checks = preflight.run(self.project_path, self.auth, cfg, env=self.env)
-        print_checks(console, checks)
-        self.checks = checks
-        self._warnings = [c for c in checks if c["level"] == "warn" and not c["ok"]]
-        return not preflight.blocking(checks)
-
-    def _repeat_warnings(self):
-        if self._warnings:
-            console.print("[yellow]Warnings from the deploy:[/yellow]")
-            print_checks(console, self._warnings)
+        return self._run_steps(self._steps())
 
     def _steps(self) -> list[tuple[str, Callable[[], bool]]]:
         """The deployment, in order.
@@ -457,32 +396,6 @@ class NativeInstanceDeployer:
             return False
         return True
 
-    def _resolve_admin_login_password(self) -> str:
-        """
-        Return the password of Odoo's `admin` user, generating it once.
-
-        Not the master password: this one is the login. Installing `base`
-        leaves `admin` with the literal "admin" from
-        `base/data/res_users_data.xml`, and the only code that replaces it is
-        the web database manager, which `list_db = False` disables. Creating
-        the database without setting this would publish an Odoo on port
-        8069 whose credentials are in Odoo's own source.
-        """
-        stored = load(self.project_path, self.env).get(ADMIN_LOGIN_PASSWD)
-        if stored:
-            return stored
-
-        generated = random_password()
-        path = save(self.project_path, self.env, {ADMIN_LOGIN_PASSWD: generated})
-        console.print(f"[green]✔[/green] Generated the password of the admin user, stored in {path}")
-        # It is applied by the database step, which only touches a database
-        # whose admin password rkd never set. Saying so here is the
-        # difference between a stored credential and a stored guess: the
-        # secret file is gitignored, so a deploy from another clone lands
-        # exactly in that case.
-        console.print("[dim]  Applied only to a database rkd initialises; an existing one keeps its own.[/dim]")
-        return generated
-
     def _ensure_database(self) -> bool:
         """
         Create the database Odoo will serve, install `base`, and set the
@@ -586,109 +499,18 @@ class NativeInstanceDeployer:
         )
         return self._ssh("bash -s", timeout=180, input=script)
 
+    # ─── database hooks ──────────────────────────────────────────────────────
+
+    def _state_script(self) -> str:
+        return native_state_script(db_name=self.db_name)
+
+    def _restore_script(self, seed_dir: str, **kwargs) -> str:
+        return native_restore_script(seed_dir, **kwargs)
+
     # ─── helpers ─────────────────────────────────────────────────────────────
-
-    def _ssh_capture(self, command: str, *, input: str, timeout: int) -> tuple[int, str, str]:
-        cmd, env = build_ssh_cmd(self.auth, self.port, self.user, self.host, command)
-        try:
-            result = subprocess.run(cmd, timeout=timeout, env=env, input=input, text=True, capture_output=True)
-        except subprocess.TimeoutExpired:
-            return 1, "", f"Timed out after {timeout}s waiting for the VPS. The remote command may still be running.\n"
-        return result.returncode, result.stdout, result.stderr
-
-    def _seed_database(self) -> bool:
-        directory = seed_dir(self.env)
-        ok, warnings = seed(
-            project_path=self.project_path,
-            env=self.env,
-            source_db=self.seed_database,
-            db_name=self.db_name,
-            state_script=native_state_script(db_name=self.db_name),
-            restore_script=lambda has_filestore: native_restore_script(
-                directory,
-                env=self.env,
-                source_db=self.seed_database,
-                db_name=self.db_name,
-                db_user=self.db_user,
-                domain=self.cfg.get("domain", ""),
-                odoo_version=self.odoo_version,
-                has_filestore=has_filestore,
-            ),
-            run=lambda script, timeout: self._ssh_capture("bash -s", input=script, timeout=timeout),
-            ssh=self._ssh,
-            rsync=self._rsync,
-            console=console,
-            before_restore=f"sudo systemctl stop {self.service_name}\n",
-        )
-        self.checks += warnings
-        self._warnings += warnings
-        return ok
-
-    def import_database(
-        self,
-        *,
-        source_env: str = "",
-        source_cfg: dict | None = None,
-        file: Path | None = None,
-        dry_run: bool = False,
-    ) -> bool:
-        """Replace this environment's database with another environment's or a file's."""
-        if dry_run:
-            return self._import(source_env, source_cfg, file, dry_run)
-        return record_run(
-            self,
-            "import-db",
-            "native",
-            lambda: self._import(source_env, source_cfg, file, dry_run),
-            source=source_env or (file.name if file else ""),
-        )
-
-    def _import(self, source_env: str, source_cfg: dict | None, file: Path | None, dry_run: bool) -> bool:
-        console.print(f"\n[bold cyan]Importing a database into {self.env.upper()} on {self.host}[/bold cyan]\n")
-        ok, self.checks = run_import(
-            env=self.env,
-            dest=endpoint(self.env, self.cfg),
-            source=endpoint(source_env, source_cfg) if source_env else None,
-            file=file,
-            dry_run=dry_run,
-            auth=self.auth,
-            vps=self.cfg["vps"],
-            domain=self.cfg.get("domain", ""),
-            restore_script=native_restore_script,
-            run=lambda script, timeout: self._ssh_capture("bash -s", input=script, timeout=timeout),
-            ssh=self._ssh,
-            rsync=self._rsync,
-            verify=self._verify_odoo_answers,
-            console=console,
-        )
-        return ok
-
-    def _rsync(self, local: str, remote: str, extra_opts: list[str] | None = None) -> bool:
-        cmd, env = build_rsync_cmd(self.auth, self.port, self.user, self.host, local, remote, extra_opts)
-        return subprocess.run(cmd, env=env).returncode == 0
-
-    def _ssh(self, command: str, timeout: int = 300, input: str | None = None, agent_forward: bool = False) -> bool:
-        cmd, env = build_ssh_cmd(self.auth, self.port, self.user, self.host, command, agent_forward=agent_forward)
-        try:
-            return subprocess.run(cmd, timeout=timeout, env=env, input=input, text=True).returncode == 0
-        except subprocess.TimeoutExpired:
-            # A step that installs a module can legitimately take half an
-            # hour; what must not happen is the whole deploy ending in a
-            # traceback that says nothing about the remote process, which is
-            # still running.
-            console.print(
-                f"[red]Timed out after {timeout}s waiting for the VPS. The remote command may still be running.[/red]"
-            )
-            return False
 
     def _show_plan(self):
         console.print("\n[bold]DRY-RUN — Steps that would be executed:[/bold]")
         for i, (label, _fn) in enumerate(self._steps(), 1):
             console.print(f"  [cyan]{i}.[/cyan] {label}")
         console.print()
-
-    def health_check(self) -> bool:
-        domain = self.cfg.get("domain", "")
-        if not domain:
-            return False
-        return self._ssh(f"curl -sf --max-time 10 https://{domain}/web/health -o /dev/null")

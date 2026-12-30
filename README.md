@@ -446,6 +446,12 @@ rkd instance deploy --env prod       # Deploy to production environment
 rkd instance deploy --env stage --dry-run  # Pre-flight checks + preview; writes nothing
 rkd instance import-db --env stage --from-env prod  # Replace stage's database with prod's (same VPS); or --file backup.zip
 rkd instance status                  # Show configured environments
+rkd instance status --remote         # Ask each server: health, last deploy, deployed commit vs HEAD
+rkd instance health --env prod       # Services, HTTP, database, disk; exits 1 when something is wrong
+rkd instance logs --env prod -f      # Follow Odoo's log (--service db for PostgreSQL)
+rkd instance backup create --env prod   # Database + filestore, kept on the server (--keep 3)
+rkd instance backup list --env prod
+rkd instance backup restore --env prod  # The most recent one, or --backup <id>
 ```
 
 **Authentication options:**
@@ -474,6 +480,14 @@ Three things worth knowing before you use it:
 - **It happens once per environment.** The deploy writes a marker inside the restored database, so a redeploy never restores again. Seeding a second time means dropping the database on the VPS by hand — deliberately, because the alternative is a flag that overwrites a client's production with a development dump.
 - **An existing database is never overwritten.** If the target already holds an Odoo that rkd did not seed, the deploy refuses and says so.
 - **What gets neutralized depends on the target.** Both regenerate the database UUID and disable the Mailpit mail server (it points at a host that does not exist on the VPS, and leaving it would make every outgoing mail fail silently). Only **staging** also disables the scheduled actions, the mail servers and the payment providers — doing that to **production** would switch off the crons of the instance you are launching. Towards staging, from Odoo 16, the deploy also runs Odoo's own `odoo neutralize` (the `neutralize.sql` of every installed module and the neutralized-database mark). Odoo 15 has no such command, and a series rkd cannot read is treated the same way: the deploy (and `rkd instance import-db`) says so and only rkd's list is applied.
+
+**Operating a deployed instance (3.26.0):**
+
+- **Backups live on the server**, under `~/.rkd/instance_backups/` of the SSH user (mode 700/600): the database and its filestore. Each one is read back in full before it counts, and only then are the ones beyond `--keep` removed. They protect you from a bad import or a bad change, **not from losing the server**: copy them elsewhere for that.
+- **A restore is exact.** Nothing is neutralized, users and scheduled actions come back as they were. The backup is verified before the current database is dropped, and it is never deleted by a restore.
+- **`rkd instance import-db --backup`** backs up the destination before replacing it, and does not touch anything if that backup fails. It removes no older backups.
+- `rkd instance health` and `status --remote` exit with 1 when something is wrong, so they can be used from cron or a monitor.
+- Health, logs and backups are also in the **Instances** tab of `rkd gui`. Restoring is terminal only.
 
 **The reverse proxy (3.12.0):** the deployed compose only *exposes* Odoo's port and labels it for Traefik — nothing is published to the host. Without a Traefik on the `traefik-public` network your domain answers nothing, even though the deploy finishes green. `rkd instance traefik --env <stage|prod>` installs it, once per host, from the same configuration `rkd traefik` renders locally:
 

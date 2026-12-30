@@ -14,6 +14,7 @@ from pathlib import Path
 import yaml
 
 from rocketdoo.core.gitman_config import gitman_has_scripts, gitman_repos
+from rocketdoo.core.models.instance import uses_legacy_shape
 from rocketdoo.core.odoo_db import database_bytes, databases_result, filestore_bytes, pg_major_version
 from rocketdoo.core.project_info import read_docker_compose
 from rocketdoo.core.ssh_manager import resolve_key_path
@@ -35,12 +36,16 @@ from .ssh_utils import build_ssh_cmd
 Check = dict
 
 _REMOTE_TIMEOUT = 90
+# `du` over a large filestore is the slow part of the session before a backup or an import.
+_MEASURE_TIMEOUT = 600
 _MIN_FREE_KB = 5 * 1024 * 1024
 _MIB = 1024 * 1024
 _GIT_PROBE_SECONDS = 30
 INSTALL_SCRIPT = "install_dependencies.sh"
 _TRAEFIK_NETWORK = "traefik-public"
 _SENTINEL = "done"
+_MIN_ADMIN_PASSWORD_LENGTH = 8
+_WEAK_ADMIN_PASSWORDS = frozenset({"admin", "password", "odoo", "12345678", "changeme", "admin123", "admin1234"})
 
 
 def _agent_has_keys() -> bool:
@@ -76,6 +81,8 @@ def local_facts(project_root: Path, cfg: dict, *, env: str) -> dict:
         "invalid_identifiers": invalid_identifiers(cfg.get("db_user", ""), cfg.get("db_name", "")),
         "invalid_remote_path": cfg.get("remote_path", "") if invalid_remote_path(cfg.get("remote_path", "")) else "",
         "native_host_clash": _sibling_native_hosts(root, env, cfg),
+        "weak_admin_password": env == "prod" and _weak_password(str(cfg.get("admin_passwd") or "")),
+        "legacy_config": _legacy_config(root),
     }
     if cfg.get("seed_database"):
         facts.update(_seed_facts(root, cfg["seed_database"]))
@@ -126,6 +133,17 @@ def _sibling_native_hosts(root: Path, env: str, cfg: dict) -> list[str]:
         and (str(other.get("vps", {}).get("host", "")).strip().lower(), _int(other.get("vps", {}).get("port", 22))) == target
     ]
     return sorted(clashing)
+
+
+def _weak_password(value: str) -> bool:
+    return bool(value) and (len(value) < _MIN_ADMIN_PASSWORD_LENGTH or value.lower() in _WEAK_ADMIN_PASSWORDS)
+
+
+def _legacy_config(root: Path) -> bool:
+    try:
+        return uses_legacy_shape(yaml.safe_load(InstanceConfigManager(root).config_path.read_text()))
+    except (OSError, ValueError, yaml.YAMLError):
+        return False
 
 
 def _seed_facts(root: Path, database: str) -> dict:
@@ -219,7 +237,7 @@ def _unreachable(kind: str, error: str) -> dict:
     return {"reachable": "no", "kind": kind, "error": error}
 
 
-def _probe(auth: dict, vps: dict, script: str, timeout: float, *, agent_forward: bool = True) -> dict:
+def _probe(auth: dict, vps: dict, script: str, timeout: float = _REMOTE_TIMEOUT, *, agent_forward: bool = True) -> dict:
     cmd, env = build_ssh_cmd(auth, vps.get("port", 22), vps["user"], vps["host"], "bash -s", agent_forward=agent_forward)
     try:
         result = subprocess.run(cmd, input=script, capture_output=True, text=True, timeout=timeout, env=env)
@@ -458,6 +476,16 @@ def _remote_checks(cfg: dict, remote: dict, env: str, local: dict) -> list[Check
 _PROXY_ERROR_CODES = {"404", "502", "503", "504"}
 
 
+def public_url_lines(domain: str) -> list[str]:
+    """Shell lines that print `http=<code>:<curl exit>` and the same for https."""
+    return [
+        "for scheme in http https; do",
+        f"  code=$(curl -s -o /dev/null -w '%{{http_code}}' --max-time 10 \"$scheme://\"{shlex.quote(domain)})",
+        '  echo "$scheme=$code:$?"',
+        "done",
+    ]
+
+
 def public_url_check(domain: str, output: str, *, env: str) -> Check:
     """
     Classify what the VPS saw when it requested the public URL of the deploy.
@@ -581,9 +609,10 @@ def _seed_checks(cfg: dict, local: dict) -> list[Check]:
     return checks
 
 
-def _local_checks(cfg: dict, local: dict) -> list[Check]:
-    invalid = local.get("invalid_identifiers", [])
-    checks = [
+def target_checks(names: list[str], paths: list[str]) -> list[Check]:
+    """Database names and remote paths that are safe to interpolate in a remote command."""
+    invalid = invalid_identifiers(*names)
+    return [
         _check(
             "database identifiers",
             "block",
@@ -591,8 +620,23 @@ def _local_checks(cfg: dict, local: dict) -> list[Check]:
             "db_user and db_name are valid" if not invalid else f"not a valid PostgreSQL identifier: {', '.join(invalid)}",
             "Up to 63 letters, digits and underscores, not starting with a digit.",
         ),
-        _remote_path_check([local.get("invalid_remote_path", "")]),
+        _remote_path_check([path for path in paths if path and invalid_remote_path(path)]),
     ]
+
+
+def connection_check(remote: dict) -> Check:
+    reachable = remote.get("reachable") == "yes"
+    return _check(
+        "vps connection",
+        "block",
+        reachable,
+        "the VPS answers" if reachable else f"{remote.get('error', 'no details')}",
+        _CONNECTION_HINTS.get(remote.get("kind"), _CONNECTION_DEFAULT_HINT),
+    )
+
+
+def _local_checks(cfg: dict, local: dict) -> list[Check]:
+    checks = target_checks(local.get("invalid_identifiers", []), [local.get("invalid_remote_path", "")])
     clash = local.get("native_host_clash", [])
     if cfg.get("type") == "native":
         checks.append(
@@ -636,6 +680,27 @@ def _local_checks(cfg: dict, local: dict) -> list[Check]:
         checks += _gitman_checks(cfg, local)
     if cfg.get("seed_database"):
         checks += _seed_checks(cfg, local)
+    if local.get("weak_admin_password"):
+        checks.append(
+            _check(
+                "admin password",
+                "warn",
+                False,
+                "admin_passwd of this production environment is weak",
+                "Empty admin_passwd in .rkd/instance.yaml so rkd generates one, or set a strong one.",
+            )
+        )
+    if local.get("legacy_config"):
+        checks.append(
+            _check(
+                "config format",
+                "warn",
+                False,
+                ".rkd/instance.yaml uses the old shape, which rkd 4.0 will not read",
+                "Reconfigure one environment with rkd instance init, or change a field from the GUI: either rewrites "
+                "the whole file. Saving without changes writes nothing.",
+            )
+        )
     # Only when the build will actually pass `--ssh default`: that flag is what
     # aborts without a socket, and it is now conditional on the same predicate.
     if cfg.get("type", "docker") == "docker" and local.get("build_needs_ssh"):
@@ -669,17 +734,8 @@ def evaluate(cfg: dict, local: dict, remote: dict | None = None, *, env: str = "
     checks = _local_checks(cfg, local)
     if remote is None:
         return checks
-    reachable = remote.get("reachable") == "yes"
-    checks.append(
-        _check(
-            "vps connection",
-            "block",
-            reachable,
-            "the VPS answers" if reachable else f"{remote.get('error', 'no details')}",
-            _CONNECTION_HINTS.get(remote.get("kind"), _CONNECTION_DEFAULT_HINT),
-        )
-    )
-    if reachable:
+    checks.append(connection_check(remote))
+    if checks[-1]["ok"]:
         checks += _remote_checks(cfg, remote, env, local)
     return checks
 
@@ -714,17 +770,7 @@ def _remote_path_check(paths: list[str]) -> Check:
 
 def _import_local_checks(dest: dict, source: dict | None, file_facts: dict | None) -> list[Check]:
     names = [dest["db_user"], dest["db_name"], *([source["db_name"]] if source else [])]
-    invalid = invalid_identifiers(*names)
-    checks = [
-        _check(
-            "database identifiers",
-            "block",
-            not invalid,
-            "db_user and db_name are valid" if not invalid else f"not a valid PostgreSQL identifier: {', '.join(invalid)}",
-            "Up to 63 letters, digits and underscores, not starting with a digit.",
-        ),
-        _remote_path_check([end["dir"] for end in (dest, source) if end and end["dir"] and invalid_remote_path(end["dir"])]),
-    ]
+    checks = target_checks(names, [end["dir"] for end in (dest, source) if end])
     if source:
         same_host = dest["host"] == source["host"]
         checks.append(
@@ -783,37 +829,57 @@ def _import_local_checks(dest: dict, source: dict | None, file_facts: dict | Non
     return checks
 
 
-def _import_disk_check(remote: dict, size_kb: int, note: str = "") -> Check:
-    free = [kb for kb in (_int(remote.get("free_tmp_kb")), _int(remote.get("free_data_kb"))) if kb]
-    needed = _MIN_FREE_KB + 2 * size_kb
+def _backup_check(dest: dict, remote: dict) -> Check:
+    # A count always answers, so an empty value is a query that failed.
+    count = remote.get("dest_db_count", "")
+    queried = bool(remote.get("dest_pg_num")) and count in ("0", "1")
+    exists = count == "1"
+    name = dest["db_name"]
+    if not queried:
+        detail = "PostgreSQL could not be queried, so the current database cannot be backed up"
+    elif not exists:
+        detail = f"{name} does not exist yet: nothing to back up"
+    else:
+        detail = f"{name} will be backed up before it is replaced"
+    return _check(
+        "backup",
+        "block" if not queried or exists else "warn",
+        queried and exists,
+        detail,
+        "Check that the database service of the destination is up, or run without --backup."
+        if not queried
+        else "The import goes on without a backup.",
+    )
+
+
+def _import_disk_check(remote: dict, size_kb: int, note: str = "", dest_kb: int | None = None) -> Check:
+    """`dest_kb` is the size of the database a backup has to hold as well; `None` without a backup."""
+    keys = ("free_tmp_kb", "free_data_kb", *(() if dest_kb is None else ("free_home_kb",)))
+    free = [_int(remote[key]) for key in keys if str(remote.get(key, "")).strip().isdigit()]
+    needed = _MIN_FREE_KB + 2 * size_kb + (dest_kb or 0)
+    backup_note = "" if dest_kb is None else f" plus {_gib(dest_kb)} to back up"
     hint = "Free some space on the VPS: the files and the restored copy exist side by side."
     if not free:
-        return _check("disk space", "block", False, "free space on the VPS could not be measured", hint)
+        unmeasured = "Check `df` and, on a Docker host, the Docker root directory on the VPS."
+        return _check("disk space", "block", False, "free space on the VPS could not be measured", unmeasured)
     return _check(
         "disk space",
         "block",
         min(free) >= needed,
-        f"{_gib(min(free))} free, {_gib(needed)} needed (5 GiB plus twice the {_gib(size_kb)} to import){note}",
+        f"{_gib(min(free))} free, {_gib(needed)} needed (5 GiB plus twice the {_gib(size_kb)} to import{backup_note}){note}",
         hint,
     )
 
 
-def import_checks(dest: dict, source: dict | None, file_facts: dict | None, remote: dict | None = None) -> list[Check]:
+def import_checks(
+    dest: dict, source: dict | None, file_facts: dict | None, remote: dict | None = None, *, backup: bool = False
+) -> list[Check]:
     """The checks of `rkd instance import-db`, all blocking; remote ones only with `remote`."""
     checks = _import_local_checks(dest, source, file_facts)
     if remote is None:
         return checks
-    reachable = remote.get("reachable") == "yes"
-    checks.append(
-        _check(
-            "vps connection",
-            "block",
-            reachable,
-            "the VPS answers" if reachable else f"{remote.get('error', 'no details')}",
-            _CONNECTION_HINTS.get(remote.get("kind"), _CONNECTION_DEFAULT_HINT),
-        )
-    )
-    if not reachable:
+    checks.append(connection_check(remote))
+    if not checks[-1]["ok"]:
         return checks
     ready = remote.get("dest_ready") == "yes"
     checks.append(
@@ -859,13 +925,27 @@ def import_checks(dest: dict, source: dict | None, file_facts: dict | None, remo
         note = ""
         if (file_facts or {}).get("format") == "custom":
             note = "; a compressed dump is measured by its file size and the restored database may take several times that"
-    checks.append(_import_disk_check(remote, size_kb, note))
+    dest_kb = None
+    if backup:
+        checks.append(_backup_check(dest, remote))
+        dest_kb = _int(remote.get("dest_db_bytes")) // 1024 + _int(remote.get("dest_filestore_kb"))
+    checks.append(_import_disk_check(remote, size_kb, note, dest_kb))
     return checks
 
 
-def import_run(auth: dict, vps: dict, *, dest: dict, source: dict | None, file_facts: dict | None, script: str) -> list[Check]:
+def import_run(
+    auth: dict,
+    vps: dict,
+    *,
+    dest: dict,
+    source: dict | None,
+    file_facts: dict | None,
+    script: str,
+    backup: bool = False,
+) -> list[Check]:
     """Local checks first: a failure already known does not wait for an SSH session."""
     local = import_checks(dest, source, file_facts)
     if blocking(local):
         return local
-    return import_checks(dest, source, file_facts, _probe(auth, vps, script, _REMOTE_TIMEOUT, agent_forward=False))
+    remote = _probe(auth, vps, script, _MEASURE_TIMEOUT, agent_forward=False)
+    return import_checks(dest, source, file_facts, remote, backup=backup)

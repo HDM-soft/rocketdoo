@@ -16,6 +16,7 @@ _log = logging.getLogger(__name__)
 
 HISTORY_FILE = ".rkd/history.jsonl"
 SCHEMA_VERSION = 1
+NOT_DEPLOYS = ("backup", "restore")
 LOG_LEVELS = {"debug": 10, "info": 20, "success": 20, "warning": 30, "error": 40}
 
 _URL_CREDENTIALS = re.compile(r"(\w+://)[^/\s:@]+:[^/\s@]+@")
@@ -116,8 +117,19 @@ def _scope(entry: dict) -> str:
 def latest(project_root) -> dict[tuple[str, str], dict]:
     found: dict[tuple[str, str], dict] = {}
     for entry in read(project_root):
-        found.setdefault((_scope(entry), entry.get("target", "")), entry)
+        if entry.get("kind") not in NOT_DEPLOYS:
+            found.setdefault((_scope(entry), entry.get("target", "")), entry)
     return found
+
+
+def last_deploy(project_root, target: str | None = None, *, kind: str = "", outcome: str = "") -> dict | None:
+    """The newest entry that deployed something, optionally of one target, kind or outcome."""
+    for entry in read(project_root, target=target):
+        if entry.get("kind") in NOT_DEPLOYS or (kind and entry.get("kind") != kind):
+            continue
+        if not outcome or entry.get("outcome") == outcome:
+            return entry
+    return None
 
 
 def status_rows(project_root, *, targets, environments) -> list[dict]:

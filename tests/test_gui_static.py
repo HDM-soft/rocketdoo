@@ -1484,3 +1484,17 @@ def test_deploy_component_adds_and_removes_targets():
     assert "api.del('/deploy/targets/'" in deploy
     assert "danger: true" in remove and "typed: name" in remove
     assert "'/deploy/init'" not in app
+
+
+def test_the_instance_operations_stream_outside_the_cards_and_never_restore():
+    js = _js()
+    view = js[js.index("const Instances = {") : js.index("const Services = {")]
+    for action in ("health", "logs", "backup"):
+        assert f"'/ws/instance/{action}?env='" in view
+    cards_end = view.rindex("</template>")
+    assert view.index('<DockerTerminal :key="backupUrl"') > cards_end
+    assert view.index('<DockerTerminal :key="opRun"') > cards_end
+    backup = view[view.index("async function backup(i)") : view.index("function onBackupDone")]
+    assert backup.index("await ask(") < backup.index("/ws/instance/backup")
+    assert "typed" not in backup and "beforeunload" in backup
+    assert "/ws/instance/restore" not in view and "function restore" not in view

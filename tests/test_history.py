@@ -341,3 +341,28 @@ class TestCli:
         (tmp_path / ".rkd" / "instance.yaml").write_text("environments: [unclosed")
         result = self._status(monkeypatch, tmp_path, docker=True)
         assert result.exit_code == 0 and "Deployments" in result.output
+
+
+class TestBackupsAreNotDeploys:
+    def _entry(self, root, kind, outcome):
+        entry = {"kind": kind, "target": "prod", "target_type": "docker"}
+        with history.recording(root, entry):
+            entry["outcome"] = outcome
+
+    def test_a_later_failed_backup_does_not_hide_the_deploy(self, tmp_path):
+        self._entry(tmp_path, "instance", "success")
+        self._entry(tmp_path, "backup", "failed")
+        self._entry(tmp_path, "restore", "failed")
+
+        assert history.latest(tmp_path)[("instance", "prod")]["kind"] == "instance"
+        assert history.last_deploy(tmp_path)["outcome"] == "success"
+        assert [e["kind"] for e in history.read(tmp_path)] == ["restore", "backup", "instance"]
+
+    def test_last_deploy_filters(self, tmp_path):
+        self._entry(tmp_path, "instance", "success")
+        self._entry(tmp_path, "import-db", "failed")
+
+        assert history.last_deploy(tmp_path, "prod")["kind"] == "import-db"
+        assert history.last_deploy(tmp_path, "prod", kind="instance", outcome="success")["kind"] == "instance"
+        assert history.last_deploy(tmp_path, "prod", kind="instance", outcome="failed") is None
+        assert history.last_deploy(tmp_path, "stage") is None
