@@ -15,7 +15,14 @@ from starlette.routing import get_route_path
 from rocketdoo import __version__
 from rocketdoo.core.project_info import project_exists
 from rocketdoo.gui.api.deploy_ops import build_deploy_run_command
-from rocketdoo.gui.api.instances import build_deploy_command, build_import_command, build_traefik_command
+from rocketdoo.gui.api.instances import (
+    build_backup_command,
+    build_deploy_command,
+    build_health_command,
+    build_import_command,
+    build_logs_command,
+    build_traefik_command,
+)
 from rocketdoo.gui.api.workspace import resolve_project
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -321,9 +328,11 @@ def create_app(
         from_env: str = "",
         file: str = "",
         dry_run: bool = False,
+        service: str = "odoo",
+        backup: bool = False,
     ):
         await websocket.accept()
-        if action not in ("import-db", "deploy", "traefik"):
+        if action not in ("import-db", "deploy", "traefik", "health", "logs", "backup"):
             await _refuse(websocket, f"Unknown action: {action}")
             return
         root = _project(project)
@@ -331,13 +340,22 @@ def create_app(
             await _refuse(websocket, "unknown project")
             return
         if action == "import-db":
-            cmd, error = await run_in_threadpool(build_import_command, root, env, from_env, file, dry_run)
+            cmd, error = await run_in_threadpool(build_import_command, root, env, from_env, file, dry_run, backup)
+        elif action == "health":
+            cmd, error = await run_in_threadpool(build_health_command, root, env)
+        elif action == "logs":
+            cmd, error = await run_in_threadpool(build_logs_command, root, env, service)
+        elif action == "backup":
+            cmd, error = await run_in_threadpool(build_backup_command, root, env)
         elif action == "traefik":
             cmd, error = await run_in_threadpool(build_traefik_command, root, env)
         else:
             cmd, error = await run_in_threadpool(build_deploy_command, root, env, dry_run)
         if error:
             await _refuse(websocket, error)
+            return
+        if action in ("health", "logs"):
+            await _stream_process(websocket, cmd, timeout=None, cwd=root, detach=True)
             return
         await _run_locked(websocket, cmd, root, (str(root), env), env)
 

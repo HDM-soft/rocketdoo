@@ -47,7 +47,7 @@ def record_run(deployer, kind: str, target_type: str, call: Callable[[], bool], 
             return ok
         finally:
             if entry["outcome"] != "success":
-                if kind == "instance":
+                if kind == "instance" or deployer.step == "backup":
                     entry["failed_step"] = deployer.step
                 try:
                     entry["blocking"] = [c["name"] for c in preflight.blocking(deployer.checks)]
@@ -166,9 +166,11 @@ def seed(
     return True, warnings
 
 
-def _describe_import(dest: dict, source: dict | None, file: Path | None, console: Console) -> None:
+def _describe_import(dest: dict, source: dict | None, file: Path | None, console: Console, backup: bool = False) -> None:
     origin = f"{source['env']} ({source['db_name']})" if source else str(file)
     console.print(f"[bold]Dry-run:[/bold] would import {origin} into {dest['env']} ({dest['db_name']})")
+    if backup:
+        console.print(f"  - back up the current database and filestore of {dest['env']} first")
     console.print(f"  - stop Odoo on {dest['env']}, replace its database and filestore, start Odoo again")
     if dest["env"] == "stage":
         console.print("  - neutralize it: crons, outgoing and incoming mail and payment providers off")
@@ -194,23 +196,39 @@ def run_import(
     rsync: Callable[[str, str, list[str]], bool],
     verify: Callable[[], bool],
     console: Console,
+    backup: Callable[[], str] | None = None,
 ) -> tuple[bool, list[dict]]:
     """Replace the database of `dest` with another environment's or a file's.
 
     Returns (ok, checks): the pre-flight checks plus the warnings the restore
     raised. Odoo is stopped and started again by the restore script itself.
+    `backup` returns the id of the backup it made, empty if it failed.
     """
     file_facts = inspect_file(file) if file else None
     checks = preflight.import_run(
-        auth, vps, dest=dest, source=source, file_facts=file_facts, script=facts_script(dest, source)
+        auth,
+        vps,
+        dest=dest,
+        source=source,
+        file_facts=file_facts,
+        script=facts_script(dest, source, backup=backup is not None),
+        backup=backup is not None,
     )
     print_checks(console, checks)
     if preflight.blocking(checks):
         return False, checks
     if dry_run:
-        _describe_import(dest, source, file, console)
+        _describe_import(dest, source, file, console, backup is not None)
         return True, checks
 
+    backup_id = ""
+    if backup and next(c for c in checks if c["name"] == "backup")["ok"]:
+        backup_id = backup()
+        if not backup_id:
+            console.print(f"[red]✗ The backup of {env} failed: nothing was changed[/red]")
+            return False, checks
+
+    go_back = f"To go back: rkd instance backup restore --env {env} --backup {backup_id}"
     remote_dir = seed_dir(env)
     warnings: list[dict] = []
     try:
@@ -260,6 +278,8 @@ def run_import(
         console.print(err, markup=False, end="")
     if rc != 0:
         console.print("[red]✗ The restore failed[/red]")
+        if backup_id:
+            console.print(go_back)
         return False, [*checks, *warnings]
     if IGNORED_STATEMENTS in err:
         warnings.append(
@@ -272,4 +292,7 @@ def run_import(
         )
     if NEUTRALIZE_SKIPPED in err:
         warnings.append(_neutralize_warning("import neutralize", dest["db_name"]))
-    return verify(), [*checks, *warnings]
+    ok = verify()
+    if not ok and backup_id:
+        console.print(go_back)
+    return ok, [*checks, *warnings]

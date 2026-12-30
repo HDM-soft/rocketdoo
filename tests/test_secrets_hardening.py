@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 
 from rocketdoo.core.deploy import vps
-from rocketdoo.core.instance import deployer_docker, deployer_native, secrets_store, ssh_utils
+from rocketdoo.core.instance import base, deployer_docker, deployer_native, secrets_store, ssh_utils
 
 SENTINEL = "RKD-SENTINEL-PASSWORD"
 
@@ -130,7 +130,7 @@ class TestNativeInstanceCallSites:
         (tmp_path / "addons").mkdir()
         deployer = self._deployer(tmp_path, monkeypatch)
         run = _RecordingRun()
-        monkeypatch.setattr(deployer_native.subprocess, "run", run)
+        monkeypatch.setattr(base.subprocess, "run", run)
 
         deployer._sync_addons()
 
@@ -144,7 +144,7 @@ class TestNativeInstanceCallSites:
     def test_ssh_passes_sshpass_env(self, tmp_path, monkeypatch):
         deployer = self._deployer(tmp_path, monkeypatch)
         run = _RecordingRun()
-        monkeypatch.setattr(deployer_native.subprocess, "run", run)
+        monkeypatch.setattr(base.subprocess, "run", run)
 
         deployer._ssh("echo hi")
 
@@ -164,7 +164,7 @@ class TestConfigureOdooStdin:
     def test_conf_content_travels_by_stdin_not_argv(self, tmp_path, monkeypatch):
         deployer = self._deployer(tmp_path, monkeypatch)
         run = _RecordingRun()
-        monkeypatch.setattr(deployer_native.subprocess, "run", run)
+        monkeypatch.setattr(base.subprocess, "run", run)
 
         deployer._configure_odoo()
 
@@ -177,7 +177,7 @@ class TestConfigureOdooStdin:
     def test_conf_content_is_unchanged(self, tmp_path, monkeypatch):
         deployer = self._deployer(tmp_path, monkeypatch)
         run = _RecordingRun()
-        monkeypatch.setattr(deployer_native.subprocess, "run", run)
+        monkeypatch.setattr(base.subprocess, "run", run)
 
         deployer._configure_odoo()
 
@@ -386,7 +386,7 @@ class TestNoSecretInConsoleOutput:
 
     def test_native_instance_deployer(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setattr(ssh_utils, "check_sshpass", lambda: True)
-        monkeypatch.setattr(deployer_native.subprocess, "run", _RecordingRun())
+        monkeypatch.setattr(base.subprocess, "run", _RecordingRun())
         cfg = _password_vps_config(admin_passwd=SENTINEL)
         deployer = deployer_native.NativeInstanceDeployer("stage", cfg, tmp_path)
 

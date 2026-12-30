@@ -9,7 +9,7 @@ from click.testing import CliRunner
 
 from rocketdoo import instance_cli
 from rocketdoo.cli_output import print_checks
-from rocketdoo.core.instance import deployer_docker, deployer_native, preflight, secrets_store, ssh_utils
+from rocketdoo.core.instance import base, deployer_docker, deployer_native, preflight, secrets_store, ssh_utils
 from rocketdoo.core.instance.enterprise import REPO
 from tests.conftest import GREEN_REMOTE
 
@@ -494,7 +494,7 @@ class TestADeployThatIsBlocked:
 
     def test_native_stops_before_touching_the_vps(self, tmp_path, monkeypatch, traced, green_preflight):
         _blocked(monkeypatch)
-        monkeypatch.setattr(deployer_native.subprocess, "run", deployer_docker.subprocess.run)
+        monkeypatch.setattr(base.subprocess, "run", deployer_docker.subprocess.run)
         deployer = deployer_native.NativeInstanceDeployer("prod", _cfg(type="native"), tmp_path)
 
         assert deployer.deploy() is False
@@ -537,7 +537,7 @@ class TestADryRun:
         assert not any("odoo_pg_pass" in " ".join(map(str, cmd)) for cmd, _ in traced)
 
     def test_native_dry_run_writes_nothing_either(self, tmp_path, monkeypatch, traced, green_preflight):
-        monkeypatch.setattr(deployer_native.subprocess, "run", deployer_docker.subprocess.run)
+        monkeypatch.setattr(base.subprocess, "run", deployer_docker.subprocess.run)
         deployer = deployer_native.NativeInstanceDeployer("prod", _cfg(type="native"), tmp_path)
 
         assert deployer.deploy(dry_run=True) is True
@@ -1107,6 +1107,7 @@ class TestImportChecks:
             _import(source=None, file_facts=facts, remote=_import_remote(free_tmp_kb=str(60 * GIB)))["disk space"]["ok"]
             is False
         )
+        assert _import(remote=_import_remote(free_data_kb="0"))["disk space"]["ok"] is False
         blind = _import(remote=_import_remote(free_tmp_kb="", free_data_kb=""))["disk space"]
         assert blind["ok"] is False and "could not be measured" in blind["detail"]
 
@@ -1179,3 +1180,117 @@ class TestRemotePathSyntax:
         checks = preflight.run(tmp_path, {}, {**_cfg(), "remote_path": "/"}, env="stage")
 
         assert "remote path syntax" in [c["name"] for c in preflight.blocking(checks)]
+
+
+class TestAdminPasswordWarning:
+    @pytest.mark.parametrize(
+        ("env", "value", "weak"),
+        [
+            ("prod", "admin", True),
+            ("prod", "ChangeMe", True),
+            ("prod", "Admin1234", True),
+            ("prod", "x9!kQ2", True),
+            ("prod", "x9!kQ2zL-long", False),
+            ("prod", "", False),
+            ("stage", "admin", False),
+        ],
+    )
+    def test_only_a_weak_declared_production_password_warns(self, tmp_path, env, value, weak):
+        facts = preflight.local_facts(tmp_path, _cfg(admin_passwd=value), env=env)
+
+        assert facts["weak_admin_password"] is weak
+
+    def test_the_value_never_leaves_the_machine_facts_or_checks(self, tmp_path):
+        secret = "s3cr3t!"
+        cfg = _cfg(admin_passwd=secret)
+
+        facts = preflight.local_facts(tmp_path, cfg, env="prod")
+        checks = preflight.evaluate(cfg, facts, env="prod")
+
+        assert secret not in repr(facts) and secret not in repr(checks)
+        warning = _by_name(checks)["admin password"]
+        assert (warning["level"], warning["ok"]) == ("warn", False)
+
+    def test_a_healthy_pre_flight_gets_no_extra_lines(self):
+        checks = _evaluate()
+
+        assert "admin password" not in checks and "config format" not in checks
+
+
+class TestConfigFormatWarning:
+    CANONICAL = {"environments": {"prod": {"vps": {"host": "h"}}}}
+
+    @pytest.mark.parametrize(
+        ("raw", "legacy"),
+        [
+            (CANONICAL, False),
+            ({"prod": {"vps": {"host": "h"}}}, True),
+            ({"environments": {"prod": {"host": "h"}}}, True),
+            ({"environments": {"prod": {"vps": {"host": "h"}, "email": "a@b.c"}}}, True),
+            ({}, False),
+        ],
+    )
+    def test_the_old_shapes_are_detected_on_the_raw_file(self, tmp_path, raw, legacy):
+        (tmp_path / ".rkd").mkdir()
+        (tmp_path / ".rkd" / "instance.yaml").write_text(yaml.safe_dump(raw))
+
+        assert preflight.local_facts(tmp_path, _cfg(), env="prod")["legacy_config"] is legacy
+
+    @pytest.mark.parametrize("content", [None, "environments: ["])
+    def test_a_missing_or_unreadable_file_is_not_legacy(self, tmp_path, content):
+        if content:
+            (tmp_path / ".rkd").mkdir()
+            (tmp_path / ".rkd" / "instance.yaml").write_text(content)
+
+        assert preflight.local_facts(tmp_path, _cfg(), env="prod")["legacy_config"] is False
+
+    def test_it_warns_and_does_not_block(self):
+        checks = preflight.evaluate(_cfg(), _local(legacy_config=True), env="prod")
+
+        assert _by_name(checks)["config format"]["level"] == "warn"
+        assert not preflight.blocking(checks)
+
+
+class TestImportBackupCheck:
+    DEST = {"env": "stage", "type": "docker", "db_user": "u", "db_name": "d", "dir": "/opt/x/stage", "odoo_version": "18.0"}
+    FACTS = {
+        "reachable": "yes",
+        "dest_ready": "yes",
+        "dest_pg_num": "160000",
+        "dest_exists": "1",
+        "dest_db_count": "1",
+        "dest_db_bytes": str(GIB * 1024),
+        "dest_filestore_kb": str(GIB),
+        "free_tmp_kb": str(100 * GIB),
+        "free_data_kb": str(100 * GIB),
+        "free_home_kb": str(100 * GIB),
+    }
+
+    def _checks(self, backup=True, **facts):
+        file_facts = {"format": "custom", "bytes": 0, "error": ""}
+        return _by_name(preflight.import_checks(self.DEST, None, file_facts, {**self.FACTS, **facts}, backup=backup))
+
+    def test_without_the_flag_there_is_no_backup_check(self):
+        assert "backup" not in self._checks(backup=False)
+
+    @pytest.mark.parametrize(
+        ("facts", "level", "ok"),
+        [
+            ({}, "block", True),
+            ({"dest_db_count": "0", "dest_exists": ""}, "warn", False),
+            ({"dest_db_count": "", "dest_exists": ""}, "block", False),
+            ({"dest_pg_num": ""}, "block", False),
+        ],
+    )
+    def test_the_backup_check(self, facts, level, ok):
+        check = self._checks(**facts)["backup"]
+
+        assert (check["level"], check["ok"]) == (level, ok)
+
+    def test_the_disk_needs_room_for_the_backup_too(self):
+        free = str(6 * GIB)
+
+        assert self._checks(backup=False, free_tmp_kb=free)["disk space"]["ok"]
+        assert not self._checks(free_tmp_kb=free)["disk space"]["ok"]
+        assert not self._checks(free_home_kb=free)["disk space"]["ok"]
+        assert self._checks(free_home_kb=str(7 * GIB))["disk space"]["ok"]

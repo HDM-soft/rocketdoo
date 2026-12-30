@@ -2187,3 +2187,83 @@ def test_the_log_stream_is_killed_when_the_browser_leaves():
     keywords = {k.arg for c in ast.walk(handler) if isinstance(c, ast.Call) for k in c.keywords}
     assert "kill" in names and "_stream_process" not in names
     assert "start_new_session" not in keywords
+
+
+class TestInstanceOperationsWebSocket:
+    def _argv(self, client, monkeypatch, url):
+        seen = []
+
+        async def fake(*args, **kwargs):
+            seen.extend(args)
+            return _Proc()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake)
+        with client.websocket_connect(url) as ws:
+            while not ws.receive_text().startswith("\x00exit:"):
+                pass
+        return seen[3:]
+
+    @pytest.mark.parametrize(
+        ("url", "argv"),
+        [
+            ("health?env=stage", ["instance", "health", "--env", "stage"]),
+            ("logs?env=stage", ["instance", "logs", "--env", "stage", "--service", "odoo", "--tail", "200"]),
+            ("logs?env=prod&service=db", ["instance", "logs", "--env", "prod", "--service", "db", "--tail", "200"]),
+            ("backup?env=prod", ["instance", "backup", "create", "--env", "prod"]),
+            (
+                "import-db?env=stage&from_env=prod&backup=true",
+                ["instance", "import-db", "--env", "stage", "--from-env", "prod", "--backup", "--yes"],
+            ),
+        ],
+    )
+    def test_each_action_runs_the_cli(self, client, project_dir, monkeypatch, url, argv):
+        _instances(project_dir)
+
+        assert self._argv(client, monkeypatch, f"/ws/instance/{url}") == argv
+
+    @pytest.mark.parametrize("url", ["health?env=qa", "backup?env=qa", "logs?env=stage&service=web"])
+    def test_an_unknown_environment_or_service_launches_nothing(self, client, project_dir, monkeypatch, url):
+        _instances(project_dir)
+
+        assert self._argv(client, monkeypatch, f"/ws/instance/{url}") == []
+
+    @pytest.mark.parametrize("action", ["health", "logs", "backup"])
+    def test_an_unexported_password_launches_nothing(self, client, project_dir, monkeypatch, action):
+        monkeypatch.delenv("INSTANCE_PROD_PASSWORD", raising=False)
+        vps = {"host": "h", "user": "u", "auth_method": "password", "password": "${INSTANCE_PROD_PASSWORD}"}
+        _instances(project_dir, vps)
+
+        assert self._argv(client, monkeypatch, f"/ws/instance/{action}?env=prod") == []
+
+    def test_a_running_import_blocks_a_backup_but_not_a_health_check(self, client, project_dir, monkeypatch):
+        import threading
+        import time
+
+        _instances(project_dir)
+        release = threading.Event()
+
+        class _Hanging(_Out):
+            async def readline(self):
+                for _ in range(300):
+                    if release.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                return b""
+
+        async def fake(*args, **kwargs):
+            proc = _Proc()
+            if "import-db" in args:
+                proc.stdout = _Hanging([])
+            return proc
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake)
+
+        with client.websocket_connect("/ws/instance/import-db?env=stage&from_env=prod") as running:
+            time.sleep(0.1)
+            with client.websocket_connect("/ws/instance/backup?env=stage") as backup:
+                assert backup.receive_text() == "[error] an operation on stage is already running"
+            with client.websocket_connect("/ws/instance/health?env=stage") as health:
+                assert health.receive_text() == "\x00exit:0"
+            release.set()
+            while not running.receive_text().startswith("\x00exit:"):
+                pass

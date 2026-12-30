@@ -1383,6 +1383,14 @@ const Instances = {
     const importUrl  = ref('')
     const installing = ref(null)
     const installUrl = ref('')
+    const backupFirst = ref({})
+    const logService = ref({})
+    const backingUp = ref(null)
+    const backupUrl = ref('')
+    const opEnv = ref(null)
+    const opUrl = ref('')
+    const opLabel = ref('')
+    const opRun = ref(0)
     const formEnv = ref('')
     const formInitial = ref(null)
     const missingEnvs = computed(() => ['stage', 'prod'].filter(e => !inst.value.some(i => i.env === e)))
@@ -1440,7 +1448,7 @@ const Instances = {
       return others(i).length ? others(i)[0].env : ''
     }
     function canImport(i) {
-      return !importing.value && !deploying.value && !installing.value && (importSource(i) !== '' || !!(importPath.value[i.env] || '').trim())
+      return !importing.value && !deploying.value && !installing.value && !backingUp.value && (importSource(i) !== '' || !!(importPath.value[i.env] || '').trim())
     }
     async function importDb(i) {
       const env = i.env
@@ -1453,7 +1461,7 @@ const Instances = {
           })) return
       const source = from ? 'from_env=' + encodeURIComponent(from) : 'file=' + encodeURIComponent(file)
       importUrl.value = '/ws/instance/import-db?env=' + encodeURIComponent(env) + '&' + source +
-        '&dry_run=' + (dry.value[env] ? 'true' : 'false')
+        '&dry_run=' + (dry.value[env] ? 'true' : 'false') + (backupFirst.value[env] ? '&backup=true' : '')
       importing.value = env
       if (!dry.value[env]) window.addEventListener('beforeunload', warnBeforeUnload)
     }
@@ -1470,6 +1478,36 @@ const Instances = {
       notify(code === 0 ? t('traefikInstalled', { env: installing.value }) : t('traefikInstallFailed', { env: installing.value }), code === 0 ? 'ok' : 'err')
     }
     function closeInstall() { installing.value = null; installUrl.value = '' }
+    function runOp(env, url, label) {
+      opEnv.value = env; opUrl.value = url; opLabel.value = label; opRun.value++
+    }
+    function checkHealth(i) {
+      runOp(i.env, '/ws/instance/health?env=' + encodeURIComponent(i.env), 'rkd instance health --env ' + i.env)
+    }
+    function showLogs(i) {
+      const service = logService.value[i.env] || 'odoo'
+      runOp(i.env, '/ws/instance/logs?env=' + encodeURIComponent(i.env) + '&service=' + service,
+        'rkd instance logs --env ' + i.env + ' --service ' + service)
+    }
+    function closeOp() { opEnv.value = null; opUrl.value = '' }
+    async function backup(i) {
+      if (!await ask({
+        title: t('instanceBackupTitle', { env: i.env }),
+        message: t('instanceBackupConfirm', { env: i.env, host: i.host }),
+        confirm: t('instanceBackup'),
+      })) return
+      backupUrl.value = '/ws/instance/backup?env=' + encodeURIComponent(i.env)
+      backingUp.value = i.env
+      window.addEventListener('beforeunload', warnBeforeUnload)
+    }
+    function onBackupDone(code) {
+      window.removeEventListener('beforeunload', warnBeforeUnload)
+      notify(code === 0 ? t('instanceBackupDone', { env: backingUp.value }) : t('instanceBackupFailed', { env: backingUp.value }), code === 0 ? 'ok' : 'err')
+    }
+    function closeBackup() {
+      window.removeEventListener('beforeunload', warnBeforeUnload)
+      backingUp.value = null; backupUrl.value = ''
+    }
     function warnBeforeUnload(e) { e.preventDefault(); e.returnValue = '' }
     function onImportDone(code) {
       window.removeEventListener('beforeunload', warnBeforeUnload)
@@ -1486,6 +1524,8 @@ const Instances = {
     return { inst, busy, deploying, deployUrl, onDeployDone, closeDeploy, dry, dbs, dbsError, load, deploy, setSeed, I,
              installing, installUrl, installTraefik, onInstallDone, closeInstall,
              formEnv, formInitial, missingEnvs, openForm, closeForm, onSaved,
+             backupFirst, logService, backingUp, backupUrl, backup, onBackupDone, closeBackup,
+             opEnv, opUrl, opLabel, opRun, checkHealth, showLogs, closeOp,
              importSrc, importPath, importing, importUrl, others, importSource, canImport, importDb, onImportDone, closeImport }
   },
   components: { DockerTerminal, EnvForm },
@@ -1551,15 +1591,26 @@ const Instances = {
           </div>
 
           <div style="border-top:1px solid var(--ln);padding-top:14px;display:flex;align-items:center;gap:10px;">
-            <button @click="deploy(i)" class="btn btn-primary" :disabled="!!deploying || !!importing || !!installing">
+            <button @click="deploy(i)" class="btn btn-primary" :disabled="!!deploying || !!importing || !!installing || !!backingUp">
               <span v-html="deploying===i.env?I.spin:I.deploy" :class="deploying===i.env?'spin':''"></span>
               {{ deploying===i.env?$t('deployingEllipsis'):$t('deploy') }}
             </button>
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--mu);cursor:pointer;">
               <input type="checkbox" v-model="dry[i.env]" style="accent-color:var(--br);"> {{ $t('dryRun') }}
             </label>
-            <button v-if="i.type==='docker'" type="button" class="btn btn-ghost" style="margin-left:auto;" :disabled="!!deploying || !!importing || !!installing" @click="installTraefik(i)">
+            <button v-if="i.type==='docker'" type="button" class="btn btn-ghost" style="margin-left:auto;" :disabled="!!deploying || !!importing || !!installing || !!backingUp" @click="installTraefik(i)">
               <span v-html="installing===i.env?I.spin:I.globe" :class="installing===i.env?'spin':''"></span> {{ $t('traefikInstall') }}
+            </button>
+          </div>
+
+          <div style="border-top:1px solid var(--ln);margin-top:14px;padding-top:14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-ghost" @click="checkHealth(i)">{{ $t('instanceHealth') }}</button>
+            <select class="input" style="width:auto;" :aria-label="$t('instanceLogsService')" :value="logService[i.env]||'odoo'" @change="logService[i.env] = $event.target.value">
+              <option v-for="s in ['odoo', 'db']" :key="s" :value="s">{{ s }}</option>
+            </select>
+            <button type="button" class="btn btn-ghost" @click="showLogs(i)">{{ $t('instanceLogs') }}</button>
+            <button type="button" class="btn btn-ghost" style="margin-left:auto;" :disabled="!!deploying || !!importing || !!installing || !!backingUp" @click="backup(i)">
+              <span v-if="backingUp===i.env" v-html="I.spin" class="spin"></span> {{ $t('instanceBackup') }}
             </button>
           </div>
 
@@ -1575,6 +1626,9 @@ const Instances = {
               </button>
             </div>
             <input v-if="importSource(i)===''" v-model="importPath[i.env]" class="input" type="text" :aria-label="$t('importFilePath')" :placeholder="$t('importFilePath')" :disabled="!!importing">
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--mu);cursor:pointer;">
+              <input type="checkbox" v-model="backupFirst[i.env]" :disabled="!!importing" style="accent-color:var(--br);"> {{ $t('importBackupFirst') }}
+            </label>
           </div>
         </div>
       </div>
@@ -1588,6 +1642,12 @@ const Instances = {
     </div>
     <div v-if="installing" style="margin-top:14px;">
       <DockerTerminal :key="installUrl" :url="installUrl" :label="'rkd instance traefik --env '+installing" @done="onInstallDone" @close="closeInstall" />
+    </div>
+    <div v-if="backingUp" style="margin-top:14px;">
+      <DockerTerminal :key="backupUrl" :url="backupUrl" :label="'rkd instance backup create --env '+backingUp" @done="onBackupDone" @close="closeBackup" />
+    </div>
+    <div v-if="opEnv" style="margin-top:14px;">
+      <DockerTerminal :key="opRun" :url="opUrl" :label="opLabel" @close="closeOp" />
     </div>
   </div>`
 }
@@ -2773,7 +2833,7 @@ const Help = {
       { id: 'containers', title: t('guideContainersTitle'), desc: t('guideContainersDesc'), chips: ['rkd up -d', 'rkd restart', 'rkd down', 'rkd logs'] },
       { id: 'modules', title: t('guideModulesTitle'), desc: t('guideModulesDesc'), chips: ['rkd gitman init', 'rkd deploy list-modules'] },
       { id: 'services', title: t('guideServicesTitle'), desc: t('guideServicesDesc'), chips: ['rkd mail on', 'rkd mail status', 'rkd traefik on', 'rkd traefik guide'] },
-      { id: 'instances', title: t('guideInstancesTitle'), desc: t('guideInstancesDesc'), chips: ['rkd instance init', 'rkd instance deploy --env ENV', 'rkd instance import-db --env ENV --from-env ENV', 'rkd instance traefik --env ENV'] },
+      { id: 'instances', title: t('guideInstancesTitle'), desc: t('guideInstancesDesc'), chips: ['rkd instance init', 'rkd instance deploy --env ENV', 'rkd instance import-db --env ENV --from-env ENV', 'rkd instance traefik --env ENV', 'rkd instance health --env ENV', 'rkd instance logs --env ENV', 'rkd instance backup create --env ENV', 'rkd instance backup restore --env ENV'] },
       { id: 'deploy', title: t('guideDeployTitle'), desc: t('guideDeployDesc'), chips: ['rkd deploy init', 'rkd deploy run -t TARGET', 'rkd deploy validate'] },
       { id: 'history', title: t('guideHistoryTitle'), desc: t('guideHistoryDesc'), chips: ['rkd deploy history'] },
       { id: 'share', title: t('guideShareTitle'), desc: t('guideShareDesc'), chips: ['rkd pack'] },

@@ -71,7 +71,6 @@ def project_summary(project_root, timeout: int = 6) -> dict:
         containers, docker_error = compose_ps_result("--all", cwd=root, timeout=timeout)
     else:
         docker_error = "docker not available"
-    last = history.read(root, limit=1)
     return {
         "name": info.project_name,
         "odoo_version": info.odoo_version,
@@ -85,7 +84,7 @@ def project_summary(project_root, timeout: int = 6) -> dict:
         "services": _service_rows(services, containers) if services and not docker_error else [],
         "docker_error": docker_error,
         "deployments": _deployments(root),
-        "last_deployment": last[0] if last else None,
+        "last_deployment": history.last_deploy(root),
         "has_instances": (root / ".rkd" / "instance.yaml").exists(),
         "has_deploy": (root / ".rkd" / "deploy.yaml").exists(),
         "mailpit": mailpit.is_enabled(root),

@@ -4,7 +4,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
-from rocketdoo.ci_cli import DEFAULT_INSTALL_TRIGGER, INSTALL_TRIGGERS, WORKFLOW_RELATIVE_PATH
+from rocketdoo.core.ci import DEFAULT_INSTALL_TRIGGER, INSTALL_TRIGGERS, WORKFLOW_RELATIVE_PATH
 from rocketdoo.gui.api.instances import CLI_COMMAND
 from rocketdoo.gui.api.workspace import project_root
 

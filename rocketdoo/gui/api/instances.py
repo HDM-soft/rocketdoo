@@ -65,6 +65,46 @@ def _password_error(env: str, vps: dict) -> str:
 CLI_COMMAND = [sys.executable, "-c", "from rocketdoo.cli import main; main()"]
 
 
+def _environment(root: Path, env: str) -> tuple[dict | None, str]:
+    """The environment from `instance.yaml` the CLI can run against without a terminal."""
+    try:
+        environments = InstanceConfigManager(root).load().get("environments", {})
+    except Exception:
+        return None, "instance.yaml not found or unreadable"
+    if env not in _ENVIRONMENTS or env not in environments:
+        return None, f"unknown environment: {env}"
+    error = _password_error(env, environments[env].get("vps") or {})
+    if error:
+        return None, error
+    return environments[env], ""
+
+
+def build_health_command(root: Path, env: str) -> tuple[list[str] | None, str]:
+    """Build the argv that runs `rkd instance health` for the GUI."""
+    _, error = _environment(root, env)
+    if error:
+        return None, error
+    return [*CLI_COMMAND, "instance", "health", "--env", env], ""
+
+
+def build_logs_command(root: Path, env: str, service: str) -> tuple[list[str] | None, str]:
+    """Build the argv that runs `rkd instance logs` for the GUI, without following."""
+    _, error = _environment(root, env)
+    if error:
+        return None, error
+    if service not in ("odoo", "db"):
+        return None, f"unknown service: {service}"
+    return [*CLI_COMMAND, "instance", "logs", "--env", env, "--service", service, "--tail", "200"], ""
+
+
+def build_backup_command(root: Path, env: str) -> tuple[list[str] | None, str]:
+    """Build the argv that runs `rkd instance backup create` for the GUI."""
+    _, error = _environment(root, env)
+    if error:
+        return None, error
+    return [*CLI_COMMAND, "instance", "backup", "create", "--env", env], ""
+
+
 def build_deploy_command(root: Path, env: str, dry_run: bool) -> tuple[list[str] | None, str]:
     """Build the argv that runs `rkd instance deploy` for the GUI.
 
@@ -108,7 +148,9 @@ def build_traefik_command(root: Path, env: str) -> tuple[list[str] | None, str]:
     return [*CLI_COMMAND, "instance", "traefik", "--env", env], ""
 
 
-def build_import_command(root: Path, env: str, from_env: str, file: str, dry_run: bool) -> tuple[list[str] | None, str]:
+def build_import_command(
+    root: Path, env: str, from_env: str, file: str, dry_run: bool, backup: bool = False
+) -> tuple[list[str] | None, str]:
     """Build the argv that runs `rkd instance import-db` for the GUI.
 
     Validated by membership against the real `instance.yaml`, never by regex:
@@ -144,6 +186,7 @@ def build_import_command(root: Path, env: str, from_env: str, file: str, dry_run
         "--env",
         env,
         *source,
+        *(["--backup"] if backup else []),
         *(["--dry-run"] if dry_run else []),
         "--yes",
     ], ""

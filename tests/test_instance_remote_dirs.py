@@ -11,7 +11,7 @@ import pytest
 
 pytestmark = pytest.mark.usefixtures("green_preflight")
 
-from rocketdoo.core.instance import deployer_docker, deployer_native, ssh_utils
+from rocketdoo.core.instance import base, deployer_docker, deployer_native, ssh_utils
 from tests.test_instance_docker import _config
 
 _STUBS = {
@@ -139,7 +139,7 @@ class TestTheDeployers:
     def _capture(self, monkeypatch, module, deployer) -> list[str]:
         sent = []
         monkeypatch.setattr(deployer, "_ssh", lambda cmd, *a, **kw: sent.append(cmd) or True)
-        monkeypatch.setattr(module.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0))
+        monkeypatch.setattr(base.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0))
         return sent
 
     def test_docker_prepares_the_remote_with_one_script_that_chowns_remote_path(self, tmp_path, monkeypatch):

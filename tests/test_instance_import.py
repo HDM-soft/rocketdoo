@@ -8,6 +8,7 @@ from click.testing import CliRunner
 from rich.console import Console
 
 from rocketdoo.cli import main
+from rocketdoo.core import history
 from rocketdoo.core.instance import config_manager, db_seed, deployer_docker, deployer_native, preflight, seeding
 
 GREEN = [{"name": "x", "level": "block", "ok": True, "detail": "ok", "hint": ""}]
@@ -293,10 +294,10 @@ class TestImportDatabase:
         if kind == "docker":
             assert "cd /opt/odoo-acme-stage/stage" in restore
             assert "docker compose stop web" in restore
-            assert "trap" in restore
+            assert "docker compose up -d web" in restore
         else:
             assert "sudo systemctl stop odoo" in restore
-            assert "trap 'sudo systemctl start odoo >/dev/null 2>&1' EXIT" in restore
+            assert "sudo systemctl start odoo" in restore
         assert vps.rsyncs() == []
         assert preflight.blocking(deployer.checks) == []
 
@@ -441,3 +442,128 @@ class TestTheCommand:
         assert result.exit_code == 0
         kwargs = _FakeDeployer.instances[0].kwargs
         assert kwargs["file"] == dump and kwargs["source_env"] == ""
+
+
+BACKUP_CHECK = {"name": "backup", "level": "block", "ok": True, "detail": "d", "hint": ""}
+
+
+class TestBackupFirst:
+    def _go(self, fakes, monkeypatch, *, ok=True, check=BACKUP_CHECK, dry_run=False):
+        monkeypatch.setattr(seeding.preflight, "import_run", lambda *a, **k: [*GREEN, check])
+
+        def backup():
+            fakes.calls.append(("backup",))
+            return "20260101T000000Z" if ok else ""
+
+        return seeding.run_import(
+            env="stage",
+            dest=DEST,
+            source=SOURCE,
+            file=None,
+            dry_run=dry_run,
+            auth={},
+            vps={},
+            domain="",
+            restore_script=fakes.restore_script,
+            run=fakes.run,
+            ssh=fakes.ssh,
+            rsync=fakes.rsync,
+            verify=fakes.verify,
+            console=Console(quiet=True),
+            backup=backup,
+        )
+
+    def test_the_backup_comes_before_the_export_and_the_restore(self, monkeypatch):
+        fakes = Fakes()
+
+        ok, _ = self._go(fakes, monkeypatch)
+
+        assert ok
+        assert fakes.kinds() == ["backup", "run", "run", "ssh", "verify"]
+        assert fakes.calls[2] == ("run", "RESTORE")
+
+    def test_a_failed_backup_sends_nothing_else(self, monkeypatch):
+        fakes = Fakes()
+
+        ok, _ = self._go(fakes, monkeypatch, ok=False)
+
+        assert not ok
+        assert fakes.kinds() == ["backup"]
+
+    def test_without_a_database_it_warns_and_goes_on(self, monkeypatch):
+        fakes = Fakes()
+
+        ok, _ = self._go(fakes, monkeypatch, check={**BACKUP_CHECK, "level": "warn", "ok": False})
+
+        assert ok and "backup" not in fakes.kinds()
+
+    def test_a_dry_run_does_not_back_up(self, monkeypatch):
+        fakes = Fakes()
+
+        assert self._go(fakes, monkeypatch, dry_run=True)[0]
+
+        assert fakes.calls == []
+
+    @pytest.mark.parametrize("answers", [True, False])
+    def test_a_failure_after_the_backup_names_the_way_back(self, monkeypatch, answers):
+        fakes = Fakes(restore_rc=1 if answers else 0)
+        fakes.verify = lambda: answers
+        console = Console(width=200)
+        monkeypatch.setattr(seeding.preflight, "import_run", lambda *a, **k: [*GREEN, BACKUP_CHECK])
+
+        with console.capture() as captured:
+            ok, _ = seeding.run_import(
+                env="stage",
+                dest=DEST,
+                source=SOURCE,
+                file=None,
+                dry_run=False,
+                auth={},
+                vps={},
+                domain="",
+                restore_script=fakes.restore_script,
+                run=fakes.run,
+                ssh=fakes.ssh,
+                rsync=fakes.rsync,
+                verify=fakes.verify,
+                console=console,
+                backup=lambda: "20260101T000000Z",
+            )
+
+        assert not ok
+        assert "rkd instance backup restore --env stage --backup 20260101T000000Z" in captured.get()
+
+
+@pytest.mark.usefixtures("green_preflight")
+@KINDS
+def test_import_with_backup_records_one_entry(tmp_path, monkeypatch, vps, kind):
+    deployer = _deployer(tmp_path, kind)
+    made = []
+    monkeypatch.setattr(deployer, "_create_backup", lambda backup_id, keep: made.append((backup_id, keep)) or True)
+    extra = {
+        "dest_exists": "1",
+        "dest_db_count": "1",
+        "dest_db_bytes": "1024",
+        "dest_filestore_kb": "1",
+        "free_home_kb": str(500 * 1024 * 1024),
+    }
+    for key, value in extra.items():
+        monkeypatch.setitem(FACTS, key, value)
+
+    assert deployer.import_database(source_env="prod", source_cfg=_cfg("prod", "docker"), backup=True)
+
+    ((_, keep),) = made
+    assert keep is None
+    (entry,) = history.read(tmp_path)
+    assert entry["kind"] == "import-db"
+
+
+@pytest.mark.usefixtures("green_preflight")
+@KINDS
+def test_every_import_takes_the_lock_of_the_environment(tmp_path, vps, kind):
+    deployer = _deployer(tmp_path, kind)
+
+    assert deployer.import_database(source_env="prod", source_cfg=_cfg("prod", "docker"))
+
+    restore = vps.scripts()[-1]
+    assert restore.index("flock -n 9") < restore.index("dropdb")

@@ -31,6 +31,19 @@ _LEGACY_ALIASES = {
 _VPS_KEYS = ("host", "port", "user", "auth_method", "ssh_key", "password")
 
 
+def uses_legacy_shape(raw: Any) -> bool:
+    """Whether a parsed instance.yaml is written in a shape only the compatibility code reads."""
+    if not isinstance(raw, dict) or not raw:
+        return False
+    if "environments" not in raw:
+        return True
+    environments = raw["environments"]
+    legacy = {*_VPS_KEYS, *_LEGACY_ALIASES}
+    return isinstance(environments, dict) and any(
+        isinstance(cfg, dict) and not legacy.isdisjoint(cfg) for cfg in environments.values()
+    )
+
+
 class VPSConnection(BaseModel):
     """How to reach the server hosting an environment."""
 
