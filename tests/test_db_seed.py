@@ -1,5 +1,6 @@
 """Scripts that seed an instance with a development database (#301)."""
 
+import hashlib
 import subprocess
 
 import pytest
@@ -31,15 +32,16 @@ def test_restore_drops_ownership_and_acl_and_uses_odoo_createdb_parameters(scrip
 
 def test_pg_restore_exit_one_is_a_warning_and_higher_is_a_failure():
     script = docker()
-    assert 'if [ "$rc" -gt 1 ]' in script
-    assert 'if [ "$rc" -eq 1 ]' in script
+    assert "env LC_ALL=C pg_restore" in script
+    assert "grep -q 'errors ignored on restore'" in script
+    assert "COPY failed" in script
     assert "warning: pg_restore ignored some statements" in script
 
 
 def test_docker_runs_inside_the_db_container_and_native_as_postgres():
     assert "cd /opt/odoo-prod/prod" in docker()
-    assert "docker compose exec -T db pg_restore -U odoo_prod" in docker()
-    assert "sudo -u postgres pg_restore -d odoo" in native()
+    assert "docker compose exec -T db env LC_ALL=C pg_restore -U odoo_prod" in docker()
+    assert "sudo -u postgres env LC_ALL=C pg_restore -d odoo" in native()
     assert "-U " not in native()
 
 
@@ -226,8 +228,8 @@ def test_every_variant_is_valid_bash_inside_braces(builder, replace, dump_format
 
 
 ODOO_NEUTRALIZE = {
-    docker: "docker compose run --rm -T --no-deps -l traefik.enable=false web odoo neutralize -d odoo --logfile= < /dev/null || fail 1",
-    native: "sudo -u odoo odoo neutralize -c /etc/odoo/odoo.conf -d odoo --logfile= < /dev/null || fail 1",
+    docker: "docker compose run --rm -T --no-deps -l traefik.enable=false web odoo neutralize -d odoo --logfile= < /dev/null",
+    native: "sudo -u odoo odoo neutralize -c /etc/odoo/odoo.conf -d odoo --logfile= < /dev/null",
 }
 
 
@@ -281,10 +283,9 @@ def test_an_unknown_dump_format_is_rejected():
 
 def test_docker_replace_stops_web_inside_the_braces_and_restarts_it_on_exit():
     script = docker(replace=True)
-    assert script.index("trap 'docker compose up -d web </dev/null >/dev/null 2>&1' EXIT") < script.index(
-        "docker compose stop web </dev/null"
-    )
-    assert script.index("docker compose stop web </dev/null") < script.index("dropdb")
+    assert "docker compose up -d web </dev/null" in script
+    assert script.index("trap finish EXIT") < script.index("docker compose stop web </dev/null")
+    assert script.index("docker compose stop web </dev/null") < script.rindex("dropdb")
     assert "already seeded" not in script
     assert "docker compose stop" not in docker()
 
@@ -297,9 +298,12 @@ class TestReplaceAndPlainRunForReal:
         replace=False,
         dump_format="custom",
         restore_rc=0,
+        restore_stderr="",
+        read_rc=0,
         psql_stderr="",
         env="prod",
         odoo_rc=0,
+        fresh=False,
         **overrides,
     ):
         bin_dir = tmp_path / "bin"
@@ -307,7 +311,9 @@ class TestReplaceAndPlainRunForReal:
         log = tmp_path / "calls.log"
         psql = '#!/bin/sh\necho "psql $*" >> %s\n' % log
         psql += 'for a in "$@"; do\n'
-        psql += '  case "$a" in *pg_database*|*ir_config_parameter*|*ir_module_module*) echo 1; exit 0;; esac\n'
+        psql += '  case "$a" in *pg_database*|*ir_config_parameter*|*ir_module_module*) echo "%s"; exit 0;; esac\n' % (
+            "" if fresh else "1"
+        )
         psql += "done\n"
         if psql_stderr:
             psql += f"echo '{psql_stderr}' >&2\n"
@@ -316,7 +322,10 @@ class TestReplaceAndPlainRunForReal:
             "psql": psql,
             "createdb": f"#!/bin/sh\necho createdb >> {log}\n",
             "dropdb": f"#!/bin/sh\necho dropdb >> {log}\n",
-            "pg_restore": f"#!/bin/sh\necho pg_restore >> {log}\nexit {restore_rc}\n",
+            "pg_restore": (
+                f'#!/bin/sh\ncase "$*" in *"-f /dev/null"*) exit {read_rc};; esac\n'
+                f"echo pg_restore >> {log}\necho '{restore_stderr}' >&2\nexit {restore_rc}\n"
+            ),
             "systemctl": f'#!/bin/sh\necho "systemctl $*" >> {log}\n',
             "sudo": '#!/bin/sh\nif [ "$1" = -u ]; then shift 2; fi\nexec "$@"\n',
             "odoo": f'#!/bin/sh\necho "odoo $*" >> {log}\nexit {odoo_rc}\n',
@@ -398,34 +407,194 @@ def test_the_plain_restore_discards_the_query_output_and_keeps_the_errors():
     assert "-f - < /opt/odoo/seed/db.sql > /dev/null 2> /opt/odoo/seed/restore.err" in script
 
 
-def test_the_restart_traps_write_to_nowhere():
-    assert "trap 'sudo systemctl start odoo >/dev/null 2>&1' EXIT" in native(replace=True)
-    assert "up -d web </dev/null >/dev/null 2>&1' EXIT" in docker(replace=True)
+PARTIAL = '#!/bin/sh\ncase "$*" in *"-f /dev/null"*) exit 0;; esac\n'
 
 
-def test_odoo_starts_again_even_when_the_session_output_is_a_broken_pipe(tmp_path):
-    bin_dir = tmp_path / "bin"
+def _import_into_stage(tmp_path, *, pg_restore, failed_drops=0, cut=False):
+    """Run the native import against fake binaries; `cut` closes the far end of the session."""
+    bin_dir, log = tmp_path / "bin", tmp_path / "calls.log"
     bin_dir.mkdir()
-    log = tmp_path / "calls.log"
+    record = f'echo "$(basename "$0") $*" >> {log}\n'
     bodies = {
-        "psql": "#!/bin/sh\ncat > /dev/null\n",
-        "createdb": "#!/bin/sh\n",
-        "dropdb": "#!/bin/sh\n",
-        "pg_restore": "#!/bin/sh\nsleep 0.3\nexit 2\n",
-        "systemctl": f'#!/bin/sh\necho noise >&2\necho "systemctl $*" >> {log}\n',
-        "sudo": '#!/bin/sh\nwhile [ "${1#-}" != "$1" ] || [ "$1" = postgres ] || [ "$1" = odoo ]; do shift; done\nexec "$@"\n',
+        "sudo": '#!/bin/sh\nwhile :; do case "$1" in -u) shift 2 ;; -*) shift ;; *) break ;; esac; done\nexec "$@"\n',
+        "psql": f"#!/bin/sh\n{record}cat > /dev/null\n",
+        "createdb": f"#!/bin/sh\n{record}",
+        "odoo": f"#!/bin/sh\n{record}echo noise >&2\n",
+        "systemctl": f"#!/bin/sh\n{record}echo noise >&2\n",
+        "sleep": "#!/bin/sh\n",
+        "pg_restore": PARTIAL + record + "/bin/sleep 0.3\n" + pg_restore,
+        # The first call is the one that makes room for the restore.
+        "dropdb": f'#!/bin/sh\n{record}n=$(grep -c dropdb {log})\n[ "$n" -eq 1 ] || [ "$n" -gt {failed_drops + 1} ]\n',
     }
     for name, body in bodies.items():
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
     (tmp_path / "db.dump").write_text("")
-    script = db_seed.native_restore_script(str(tmp_path), env="prod", has_filestore=False, replace=True, **ARGS)
-
-    subprocess.run(
-        ["bash", "-c", "bash -s 2>&1 | true"],
+    script = db_seed.native_restore_script(str(tmp_path), env="stage", has_filestore=False, replace=True, **ARGS)
+    result = subprocess.run(
+        ["bash", "-c", "bash -s 2>&1 | true"] if cut else ["bash", "-s"],
         input=script,
+        capture_output=True,
         text=True,
-        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path)},
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path), "TMPDIR": str(tmp_path)},
     )
+    assert not list(tmp_path.glob("tmp.*"))
+    return result, [line.split()[0] for line in log.read_text().splitlines()], log.read_text()
 
-    assert "systemctl start odoo" in log.read_text()
+
+IGNORED = 'echo "pg_restore: warning: errors ignored on restore: 1" >&2\nexit 1\n'
+
+
+def test_a_cut_session_still_neutralizes_before_odoo_starts(tmp_path):
+    _, names, _ = _import_into_stage(tmp_path, pg_restore=IGNORED, cut=True)
+    assert names == ["systemctl", "dropdb", "createdb", "pg_restore", "psql", "odoo", "systemctl"]
+
+
+def test_a_failed_restore_on_a_cut_session_drops_the_database_before_odoo_starts(tmp_path):
+    _, names, calls = _import_into_stage(tmp_path, pg_restore="echo boom >&2\nexit 2\n", cut=True)
+    assert names == ["systemctl", "dropdb", "createdb", "pg_restore", "dropdb", "systemctl"]
+    assert "systemctl start odoo" in calls
+
+
+def test_the_drop_is_retried_while_the_server_restarts(tmp_path):
+    result, names, calls = _import_into_stage(tmp_path, pg_restore="exit 2\n", failed_drops=2)
+    assert result.returncode == 2
+    assert names.count("dropdb") == 4
+    assert "systemctl start odoo" in calls
+    assert db_seed.DROP_FAILED not in result.stderr
+
+
+def test_odoo_stays_stopped_over_a_database_that_could_not_be_dropped(tmp_path):
+    result, _, calls = _import_into_stage(tmp_path, pg_restore="exit 2\n", failed_drops=99)
+    assert result.returncode == 2
+    assert "systemctl start odoo" not in calls
+    assert db_seed.DROP_FAILED in result.stderr
+
+
+def test_a_full_disk_is_not_an_ignored_statement(tmp_path):
+    full = 'echo "ERROR:  could not extend file: No space left on device" >&2\n' + IGNORED
+    result, names, _ = _import_into_stage(tmp_path, pg_restore=full)
+    assert result.returncode == 1
+    assert names[-2:] == ["dropdb", "systemctl"]
+
+
+@pytest.mark.parametrize(
+    ("builder", "env", "replace", "dump_format", "digest"),
+    [
+        (docker, "stage", False, "custom", "4a298933dff06b1d"),
+        (docker, "stage", False, "plain", "bc03abe605597388"),
+        (docker, "stage", True, "custom", "7eb0d6ad4ddec29c"),
+        (docker, "stage", True, "plain", "8c66e5c50f95194b"),
+        (docker, "prod", False, "custom", "edc35b8543517ed0"),
+        (docker, "prod", False, "plain", "7fd462daa6305fa5"),
+        (docker, "prod", True, "custom", "3949b288c18590e5"),
+        (docker, "prod", True, "plain", "e6ddf2c587f565d0"),
+        (native, "stage", False, "custom", "c4747cbcd276f03d"),
+        (native, "stage", False, "plain", "6f66ce31e91fff66"),
+        (native, "stage", True, "custom", "fa57ccd921dcfa9b"),
+        (native, "stage", True, "plain", "12c0bb43541710be"),
+        (native, "prod", False, "custom", "50a3463c853568ca"),
+        (native, "prod", False, "plain", "5117250fa0548515"),
+        (native, "prod", True, "custom", "1d870676d9292c7e"),
+        (native, "prod", True, "plain", "b9e0e88a28515a87"),
+    ],
+)
+def test_the_default_restore_script_text_is_pinned(builder, env, replace, dump_format, digest):
+    script = builder(env, replace=replace, dump_format=dump_format)
+    assert hashlib.sha256(script.encode()).hexdigest()[:16] == digest
+
+
+@pytest.mark.parametrize("builder", [docker, native])
+def test_exact_needs_replace(builder):
+    with pytest.raises(ValueError):
+        builder(exact=True)
+
+
+@pytest.mark.parametrize("env", ["stage", "prod"])
+@pytest.mark.parametrize("builder", [docker, native])
+def test_an_exact_restore_neutralizes_and_marks_nothing(builder, env):
+    script = builder(env, replace=True, exact=True)
+
+    subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+    for forbidden in ("ir_cron", "database.uuid", "rkd.seeded_from", "neutralize", "RKD_SQL_EOF", "ir_config_parameter"):
+        assert forbidden not in script
+    drop = script.index("\n" + ("docker compose exec -T db" if builder is docker else "sudo -u postgres") + " dropdb")
+    assert script.index("pg_restore -f /dev/null") < drop
+    assert script.index("gzip -t") < drop
+
+
+class TestExactRestoreRunsForReal:
+    def _run(self, tmp_path, *, failing=""):
+        bin_dir, seed_dir = tmp_path / "bin", tmp_path / "seed"
+        bin_dir.mkdir()
+        seed_dir.mkdir()
+        (seed_dir / "db.dump").write_text("PGDMP")
+        (seed_dir / "filestore.tar.gz").write_text("x")
+        log = tmp_path / "calls"
+        body = f'#!/bin/sh\necho "$(basename "$0") $*" >> {log}\n'
+        stubs = {
+            "sudo": f'{body}[ "$1" = -u ] && shift 2\ncase "$1" in systemctl|sh) exit 0;; esac\nexec "$@"\n',
+            "gzip": f"{body}exit {1 if failing == 'gzip' else 0}\n",
+            "pg_restore": f'{body}case "$*" in *"-f /dev/null"*) exit {1 if failing == "read" else 0};; esac\nexit 0\n',
+            "dropdb": body,
+            "createdb": body,
+        }
+        for name, content in stubs.items():
+            (bin_dir / name).write_text(content)
+            (bin_dir / name).chmod(0o755)
+        script = db_seed.native_restore_script(str(seed_dir), env="prod", replace=True, exact=True, **ARGS)
+        result = subprocess.run(
+            ["bash", "-s"], input=script, text=True, capture_output=True, env={"PATH": f"{bin_dir}:/usr/bin:/bin"}
+        )
+        return result, log.read_text().splitlines()
+
+    @pytest.mark.parametrize("failing", ["read", "gzip"])
+    def test_an_unreadable_archive_drops_nothing_and_leaves_odoo_running(self, tmp_path, failing):
+        result, calls = self._run(tmp_path, failing=failing)
+
+        assert result.returncode != 0
+        assert not [c for c in calls if "dropdb" in c]
+        assert not [c for c in calls if "systemctl" in c]
+
+    def test_readable_archives_replace_the_database(self, tmp_path):
+        result, calls = self._run(tmp_path)
+
+        assert result.returncode == 0, result.stderr
+        assert any(c.startswith("dropdb") for c in calls) and any(c.startswith("createdb") for c in calls)
+        assert not [c for c in calls if "psql" in c]
+        assert calls[-1] == "sudo systemctl start odoo"
+
+
+class TestPgRestoreExitOne(TestReplaceAndPlainRunForReal):
+    IGNORED = "pg_restore: warning: errors ignored on restore: 2"
+
+    def test_ignored_statements_alone_are_a_warning(self, tmp_path):
+        result, calls = self._run(tmp_path, replace=True, restore_rc=1, restore_stderr=self.IGNORED)
+
+        assert result.returncode == 0
+        assert db_seed.RESTORE_WARNING in result.stderr and self.IGNORED in result.stderr
+        assert calls.count("dropdb") == 1
+
+    @pytest.mark.parametrize("replace", [True, False])
+    @pytest.mark.parametrize(
+        "messages",
+        [
+            "pg_restore: error: could not read from input file",
+            'pg_restore: error: COPY failed for table "x"\npg_restore: warning: errors ignored on restore: 1',
+            "server closed the connection unexpectedly\npg_restore: warning: errors ignored on restore: 9",
+            "",
+        ],
+    )
+    def test_anything_else_fails_and_drops(self, tmp_path, replace, messages):
+        result, calls = self._run(tmp_path, replace=replace, fresh=not replace, restore_rc=1, restore_stderr=messages)
+
+        assert result.returncode == 1
+        assert db_seed.RESTORE_WARNING not in result.stderr
+        assert "pg_restore failed" in result.stderr
+        assert calls.count("dropdb") == (2 if replace else 1)
+
+    def test_a_dump_that_cannot_be_read_in_full_touches_nothing(self, tmp_path):
+        result, calls = self._run(tmp_path, replace=True, read_rc=1)
+
+        assert result.returncode != 0
+        assert calls == []

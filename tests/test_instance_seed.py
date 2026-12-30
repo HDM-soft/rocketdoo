@@ -15,6 +15,7 @@ from click.testing import CliRunner
 
 from rocketdoo.cli import main
 from rocketdoo.core.instance import (
+    base,
     config_manager,
     db_seed,
     deployer_docker,
@@ -120,7 +121,7 @@ def _deploy(kind, tmp_path, monkeypatch, vps, *, dry_run=False, env="prod", **ov
         monkeypatch.setattr(deployer_docker.subprocess, "run", vps)
         deployer = deployer_docker.DockerInstanceDeployer(env, _docker_cfg(**overrides), tmp_path)
     else:
-        monkeypatch.setattr(deployer_native.subprocess, "run", vps)
+        monkeypatch.setattr(base.subprocess, "run", vps)
         deployer = deployer_native.NativeInstanceDeployer(env, _native_cfg(**overrides), tmp_path)
     return deployer, deployer.deploy(dry_run=dry_run)
 

@@ -128,7 +128,7 @@ def stage_file(path: Path, out_dir: Path, db_name: str) -> tuple[str, bool]:
 def _filestore_tar(db_name: str) -> str:
     root, db = shlex.quote(FILESTORE_ROOT), shlex.quote(db_name)
     present = shlex.quote(f"{FILESTORE_ROOT}/{db_name}")
-    return shlex.quote(f"if [ -d {present} ]; then tar -czf - -C {root} {db}; fi")
+    return shlex.quote(f"if [ -d {present} ]; then tar -czf - -C {root} {db}; [ $? -le 1 ]; fi")
 
 
 def export_script(source: dict, seed_dir: str) -> str:
@@ -163,49 +163,71 @@ def parse_filestore(stdout: str) -> bool | None:
     return None
 
 
-def _psql(ep: dict, statement: str) -> str:
+def psql(ep: dict, statement: str, database: str = "") -> str:
+    """A `$(...)` that answers `statement` on the server of `ep`, against `postgres` by default."""
     if ep["type"] == "docker":
         return (
             f"$(cd {shlex.quote(ep['dir'])} && docker compose exec -T db psql -U {shlex.quote(ep['db_user'])} "
-            f"-d postgres -tAc {shlex.quote(statement)} {_NO_STDIN} 2>/dev/null)"
+            f"-d {shlex.quote(database or 'postgres')} -tAc {shlex.quote(statement)} {_NO_STDIN} 2>/dev/null)"
         )
-    return f"$(sudo -n -u postgres psql -tAc {shlex.quote(statement)} 2>/dev/null)"
+    target = f"-d {shlex.quote(database)} " if database else ""
+    return f"$(sudo -n -u postgres psql {target}-tAc {shlex.quote(statement)} 2>/dev/null)"
 
 
-def facts_script(dest: dict, source: dict | None = None) -> str:
-    """One read-only session that prints `key=value` facts about the host, `dest` and `source`."""
-    pg_version = "SHOW server_version_num"
-    data_dir = f'"{_DOCKER_ROOT}"' if dest["type"] == "docker" else "/var/lib/postgresql"
-    if dest["type"] == "docker":
-        compose = shlex.quote(f"{dest['dir']}/docker-compose.yml")
-        ready = (
-            f"[ -f {compose} ] && (cd {shlex.quote(dest['dir'])} && "
+def data_dir(ep: dict) -> str:
+    """Where PostgreSQL keeps the databases of `ep`, as a shell word."""
+    return f'"{_DOCKER_ROOT}"' if ep["type"] == "docker" else "/var/lib/postgresql"
+
+
+def ready_test(ep: dict) -> str:
+    """A command line that prints `yes` or `no`: whether `ep` is deployed and can be read."""
+    if ep["type"] == "docker":
+        compose = shlex.quote(f"{ep['dir']}/docker-compose.yml")
+        return (
+            f"[ -f {compose} ] && (cd {shlex.quote(ep['dir'])} && "
             f"docker compose ps --status running -q db {_NO_STDIN} | grep -q .) && echo yes || echo no"
         )
+    return "systemctl cat odoo >/dev/null 2>&1 && echo yes || echo no"
+
+
+def size_lines(prefix: str, ep: dict) -> list[str]:
+    """Facts on the database of `ep`: whether it exists, its bytes and the KB of its filestore."""
+    name = ep["db_name"].replace("'", "''")
+    filestore = shlex.quote(f"{FILESTORE_ROOT}/{ep['db_name']}")
+    if ep["type"] == "docker":
+        du = f"docker compose exec -T web du -sk {filestore} {_NO_STDIN}"
+        du = f"$(cd {shlex.quote(ep['dir'])} && {du} 2>/dev/null | cut -f1)"
     else:
-        ready = "systemctl cat odoo >/dev/null 2>&1 && echo yes || echo no"
+        du = f"$(sudo -n du -sk {filestore} 2>/dev/null | cut -f1)"
+    exists = f"SELECT 1 FROM pg_database WHERE datname = '{name}'"
+    size = f"SELECT pg_database_size('{name}')"
+    return [
+        f"echo {prefix}_exists={psql(ep, exists)}",
+        f"echo {prefix}_db_bytes={psql(ep, size)}",
+        f"echo {prefix}_filestore_kb={du}",
+    ]
+
+
+def facts_script(dest: dict, source: dict | None = None, *, backup: bool = False) -> str:
+    """One read-only session that prints `key=value` facts about the host, `dest` and `source`."""
+    pg_version = "SHOW server_version_num"
     lines = [
         "{",
         "echo free_tmp_kb=$(df -Pk /var/tmp | awk 'NR==2 {print $4}')",
-        f"echo free_data_kb=$(df -Pk {data_dir} | awk 'NR==2 {{print $4}}')",
-        f"echo dest_ready=$({ready})",
-        f"echo dest_pg_num={_psql(dest, pg_version)}",
+        f"echo free_data_kb=$(df -Pk {data_dir(dest)} | awk 'NR==2 {{print $4}}')",
+        f"echo dest_ready=$({ready_test(dest)})",
+        f"echo dest_pg_num={psql(dest, pg_version)}",
     ]
     if source is not None:
-        name = source["db_name"].replace("'", "''")
-        filestore = shlex.quote(f"{FILESTORE_ROOT}/{source['db_name']}")
-        exists = f"SELECT 1 FROM pg_database WHERE datname = '{name}'"
-        size = f"SELECT pg_database_size('{name}')"
-        if source["type"] == "docker":
-            du = f"docker compose exec -T web du -sk {filestore} {_NO_STDIN}"
-            du = f"$(cd {shlex.quote(source['dir'])} && {du} 2>/dev/null | cut -f1)"
-        else:
-            du = f"$(sudo -n du -sk {filestore} 2>/dev/null | cut -f1)"
+        exists, size, filestore = size_lines("source", source)
+        lines += [exists, size, f"echo source_pg_num={psql(source, pg_version)}", filestore]
+    if backup:
+        name = dest["db_name"].replace("'", "''")
+        count = f"SELECT count(*) FROM pg_database WHERE datname = '{name}'"
         lines += [
-            f"echo source_exists={_psql(source, exists)}",
-            f"echo source_db_bytes={_psql(source, size)}",
-            f"echo source_pg_num={_psql(source, pg_version)}",
-            f"echo source_filestore_kb={du}",
+            f"echo dest_db_count={psql(dest, count)}",
+            *size_lines("dest", dest),
+            "echo free_home_kb=$(df -Pk \"$HOME\" | awk 'NR==2 {print $4}')",
         ]
     lines += ["echo done=yes", "exit 0", "}"]
     return "\n".join(lines) + "\n"
