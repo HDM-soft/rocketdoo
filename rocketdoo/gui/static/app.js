@@ -2044,7 +2044,7 @@ const Deploy = {
           <div style="font-size:12px;margin-bottom:14px;">
             <div style="display:flex;gap:10px;"><span style="color:var(--su);min-width:48px;">{{ $t('host') }}</span><span style="color:var(--tx);font-family:monospace;">{{ t.host||'—' }}</span></div>
           </div>
-          <div style="border-top:1px solid var(--ln);padding-top:12px;display:flex;gap:8px;">
+          <div style="border-top:1px solid var(--ln);padding-top:12px;display:flex;flex-wrap:wrap;gap:8px;">
             <button @click="deployTarget(t.name)" class="btn btn-primary btn-sm" :disabled="!!running">
               <span v-html="running===t.name?I.spin:I.deploy" :class="running===t.name?'spin':''"></span> {{ $t('deploy') }}
             </button>
