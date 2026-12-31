@@ -338,7 +338,7 @@ def deploy_history(limit, target):
     """
     Show the recorded deployments, newest first
 
-    Covers module deploys, instance deploys and database imports.
+    Covers module deploys, instance deploys, database imports, backups and restores.
     """
     entries = history.read(Path.cwd(), limit=limit or None, target=target)
     if not entries:

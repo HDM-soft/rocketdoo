@@ -24,6 +24,7 @@ from rocketdoo.core.models import (
     VPSConnection,
     get_profile,
 )
+from rocketdoo.core.models.instance import uses_legacy_shape
 
 # The two shapes found in the wild, describing the same environment.
 NESTED = {
@@ -375,3 +376,23 @@ class TestProjectConfig:
         there has to fail at once instead of disappearing from the panel."""
         with pytest.raises(ValidationError):
             ProjectConfig(odoo_prot="8069")
+
+
+class TestUsesLegacyShape:
+    def test_the_canonical_shape_is_not_legacy(self):
+        assert not uses_legacy_shape({"environments": {"prod": {"vps": {"host": "h"}, "odoo_version": "18.0"}}})
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            {"prod": NESTED},
+            {"environments": {"prod": {"password_ref": "${X}"}}},
+            {"environments": {"prod": {"port": 22}}},
+        ],
+    )
+    def test_no_wrapper_flat_keys_and_aliases_are_legacy(self, raw):
+        assert uses_legacy_shape(raw)
+
+    @pytest.mark.parametrize("raw", [None, {}, [], {"environments": None}])
+    def test_nothing_to_read_is_not_legacy(self, raw):
+        assert not uses_legacy_shape(raw)

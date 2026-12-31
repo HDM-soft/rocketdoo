@@ -43,12 +43,15 @@ PURE_CORE = [
     "core/unpack.py",
     "core/history.py",
     "core/status.py",
+    "core/ci.py",
     "core/instance/enterprise.py",
     "core/instance/db_seed.py",
     "core/instance/db_import.py",
     "core/instance/gitman_remote.py",
     "core/instance/preflight.py",
     "core/instance/proxy.py",
+    "core/instance/health.py",
+    "core/instance/backups.py",
 ]
 
 NO_CWD: list[str] = [
@@ -61,12 +64,15 @@ NO_CWD: list[str] = [
     "core/unpack.py",
     "core/history.py",
     "core/status.py",
+    "core/ci.py",
     "core/instance/enterprise.py",
     "core/instance/db_seed.py",
     "core/instance/db_import.py",
     "core/instance/gitman_remote.py",
     "core/instance/preflight.py",
     "core/instance/proxy.py",
+    "core/instance/health.py",
+    "core/instance/backups.py",
 ]
 
 _FORBIDDEN_IMPORTS = {"click", "questionary", "rich", "typer"}
@@ -195,5 +201,59 @@ def test_pure_core_modules_have_no_presentation_layer():
 
 def test_no_cwd_modules_do_not_default_to_the_process_cwd():
     violations = {path: _cwd_violations(_module_ast(path)) for path in NO_CWD}
+    violations = {path: found for path, found in violations.items() if found}
+    assert not violations, violations
+
+
+def _cli_imports(tree: ast.Module) -> list[str]:
+    """Imports of a `*_cli` module of the package, absolute or relative, at any depth."""
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names if alias.name.startswith("rocketdoo.")]
+        elif isinstance(node, ast.ImportFrom) and (node.level or (node.module or "").split(".")[0] == "rocketdoo"):
+            module = node.module or ""
+            names = [alias.name for alias in node.names] if module in ("", "rocketdoo") else []
+            modules = [module, *names]
+        else:
+            continue
+        found += [
+            f"line {node.lineno}: imports '{module}'"
+            for module in modules
+            if any(part.endswith("_cli") for part in module.split("."))
+        ]
+    return found
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import rocketdoo.ci_cli\n",
+        "from rocketdoo.ci_cli import WORKFLOW\n",
+        "from rocketdoo import ci_cli\n",
+        "from ..ci_cli import WORKFLOW\n",
+        "from .. import mail_cli\n",
+        "def f():\n    from rocketdoo.ci_cli import WORKFLOW\n",
+    ],
+)
+def test_cli_import_guard_flags_each_form(source):
+    assert _cli_imports(ast.parse(source))
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from rocketdoo.cli_output import print_checks\n",
+        "from rocketdoo.gui.api.ci import run_cli\n",
+        "from .ci import run_cli\n",
+    ],
+)
+def test_cli_import_guard_accepts_what_is_not_a_cli_module(source):
+    assert not _cli_imports(ast.parse(source))
+
+
+def test_core_and_gui_do_not_import_the_cli_layer():
+    paths = [*(ROCKETDOO_ROOT / "core").rglob("*.py"), *(ROCKETDOO_ROOT / "gui").rglob("*.py")]
+    violations = {str(path.relative_to(ROCKETDOO_ROOT)): _cli_imports(ast.parse(path.read_text())) for path in paths}
     violations = {path: found for path, found in violations.items() if found}
     assert not violations, violations

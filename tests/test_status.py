@@ -94,6 +94,17 @@ def test_last_deployment_and_configured_flags(project, compose):
     assert summary["has_deploy"] is True
 
 
+def test_a_later_backup_is_not_the_last_deployment(project, compose):
+    (project / ".rkd").mkdir()
+    lines = [
+        {"kind": "instance", "target": "prod", "outcome": "success"},
+        {"kind": "backup", "target": "prod", "outcome": "failed"},
+    ]
+    (project / ".rkd" / "history.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+    assert status.project_summary(project)["last_deployment"]["kind"] == "instance"
+
+
 def test_mailpit_and_traefik_flags(project, compose):
     summary = status.project_summary(project)
     assert summary["mailpit"] is False

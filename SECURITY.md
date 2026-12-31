@@ -234,6 +234,12 @@ mira la pantalla.
 
 ## Lo que esto NO cubre
 
+**Los backups de instancia quedan en el mismo servidor (#404, 3.26.0).** `rkd instance backup create` e
+`import-db --backup` dejan la base completa y el filestore, sin cifrar, en
+`~/.rkd/instance_backups/` del usuario SSH (directorios en 700, archivos en 600). Quien pueda leer
+los archivos de ese usuario puede leer los datos del cliente, igual que con la base viva. No protegen
+de perder el servidor: para eso hay que copiarlos afuera.
+
 **`rkd instance import-db --file` ejecuta el SQL del archivo con privilegios altos (#357, 3.18.0).** El
 `dump.sql` de un zip del gestor de Odoo, un `.sql` plano y un dump custom (`.dump`: sus entradas de TOC
 son SQL, y un `RESET ROLE` dentro de él deshace el `--role` en el camino nativo) se restauran con `psql` o

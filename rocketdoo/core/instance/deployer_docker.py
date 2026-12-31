@@ -8,15 +8,13 @@ Build flow (requires SSH agent for gitman private repos):
   VPS   → docker compose up -d
 """
 
-import functools
-import shlex
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader
-from rich.console import Console
 
 from rocketdoo.cli_output import print_checks
 from rocketdoo.core import addons_path as local_addons
@@ -25,6 +23,7 @@ from rocketdoo.core.traefik import NETWORK as TRAEFIK_NETWORK
 from rocketdoo.core.traefik import router_slug
 
 from . import preflight
+from .base import _ADMIN_PASSWORD_MARK, InstanceDeployer, console
 from .config_manager import (
     LOG_LEVEL_BY_ENV,
     PG_PROFILES,
@@ -33,15 +32,11 @@ from .config_manager import (
     db_maxconn,
     resources_for,
 )
-from .db_import import endpoint
 from .db_seed import SEEDED_MARK, docker_restore_script, docker_state_script
 from .enterprise import branch, clone_script
 from .gitman_remote import GITMAN_DIR
-from .secrets_store import ADMIN_LOGIN_PASSWD, ADMIN_PASSWD, PG_PASS, load, random_password, save
-from .seeding import record_run, run_import, seed, seed_dir
-from .ssh_utils import build_rsync_cmd, build_ssh_cmd, ensure_dirs_command, resolve_auth
-
-console = Console()
+from .secrets_store import ADMIN_PASSWD, PG_PASS, load, random_password, save
+from .ssh_utils import build_ssh_cmd, ensure_dirs_command
 
 _TEMPLATES_DIR = Path(__file__).parent.parent.parent / "templates" / "instance"
 
@@ -51,14 +46,10 @@ _HTTP_PORT = 8069
 _DB_READY_RETRIES = 60
 _HTTP_RETRIES = 45
 
-# Written once the admin user's password has been replaced, so a step
-# that failed is retried instead of skipped for good.
-_ADMIN_PASSWORD_MARK = "rkd.admin_password_set"
-
 _PLACEHOLDER = "<generated at deploy time>"
 
 
-class DockerInstanceDeployer:
+class DockerInstanceDeployer(InstanceDeployer):
     """
     Deploys a full Odoo instance (stage or prod) to a VPS running Docker.
 
@@ -73,62 +64,59 @@ class DockerInstanceDeployer:
         └── gitman.{env}.yml       ← optional
     """
 
+    target_type = "docker"
+    default_remote_path = "/opt/odoo-{env}"
+    _ssh_timeout = 600
+    _banner = "Deploying {env} to {host}"
+    _preflight_text = "Pre-flight checks (repository probes can take up to 30 s)..."
+
+    _STEP_TEXT = {
+        "render": ("Rendering configuration files", "Configuration files rendered", ""),
+        "prepare remote": ("Preparing remote directory", "Remote directory ready", ""),
+        "transfer": ("Transferring files", "Files transferred", ""),
+        "build": ("Building Docker image (this may take a while)", "Image built", ""),
+        "database": ("Ensuring database {db_name}", "Database ready", ""),
+        "start": ("Starting services", "Services started", ""),
+        "verify": ("Verifying Odoo answers", "Odoo answers", "Odoo did not answer after the deploy"),
+    }
+
     def __init__(self, env: str, env_config: dict, project_path: Path):
-        self.env = env
-        self.cfg = env_config
-        self.project_path = Path(project_path)
-
-        vps = env_config["vps"]
-        self.host = vps["host"]
-        self.port = vps.get("port", 22)
-        self.user = vps["user"]
-        self.remote_path = env_config.get("remote_path", f"/opt/odoo-{env}")
-        self.auth = resolve_auth(vps, env, project_path)
+        super().__init__(env, env_config, project_path)
         self.enterprise_path = f"{self.remote_path}/enterprise"
-
-        self.db_user = env_config.get("db_user") or f"odoo_{env}"
-        self.db_name = env_config.get("db_name") or self.db_user
-        self.seed_database = env_config.get("seed_database", "")
-
         self.pg = PG_PROFILES.get(env_config.get("pg_profile"), PG_PROFILES["small"])
         self.project_name = self._detect_project_name()
         self.slug = router_slug(self.project_name)
-        self.checks: list[dict] = []
-        self.step = ""
-        self._warnings: list[dict] = []
 
-    # ─── public API ──────────────────────────────────────────────────────────
+    # ─── flow ────────────────────────────────────────────────────────────────
 
-    def deploy(self, dry_run: bool = False) -> bool:
-        """Run full deployment. Returns True on success."""
-        if dry_run:
-            return self._deploy(dry_run)
-        return record_run(self, "instance", "docker", lambda: self._deploy(dry_run))
+    def _steps(self) -> list[tuple[str, Callable[[], bool]]]:
+        return [
+            ("render", self._render),
+            ("prepare remote", self._prepare_remote),
+            ("transfer", lambda: self._transfer(self._workdir)),
+            ("build", self._build),
+            ("database", self._ensure_database),
+            ("start", self._start),
+            ("verify", self._verify_odoo_answers),
+        ]
 
-    def _deploy(self, dry_run: bool) -> bool:
-        console.print(f"\n[bold cyan]Deploying {self.env.upper()} to {self.host}[/bold cyan]\n")
+    def _step_text(self, number: int, name: str) -> tuple[str, str, str]:
+        progress, done, failed = self._STEP_TEXT[name]
+        return f"Step {number}/7 — {progress.format(db_name=self.db_name)}", done, failed
 
-        self.step = "pre-flight"
-        if not self._preflight():
-            return False
-
-        try:
-            return self._run(dry_run)
-        finally:
-            self._repeat_warnings()
+    def _render(self, dry_run: bool = False) -> bool:
+        self._render_templates(self._workdir, dry_run=dry_run)
+        return True
 
     def _run(self, dry_run: bool) -> bool:
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-
-            self.step = "render"
-            console.print("[dim]Step 1/7 — Rendering configuration files...[/dim]")
-            self._render_templates(tmp_path, dry_run=dry_run)
-            console.print("[green]✓[/green] Configuration files rendered")
+            self._workdir = Path(tmp)
+            steps = self._steps()
 
             if dry_run:
+                self._run_steps([("render", lambda: self._render(dry_run=True))])
                 console.print("\n[yellow]DRY-RUN: Skipping transfer and build.[/yellow]")
-                self._show_generated_files(tmp_path)
+                self._show_generated_files(self._workdir)
                 if self.seed_database:
                     console.print(
                         f"[dim]A real run would also restore the local database [bold]{self.seed_database}[/bold] "
@@ -139,62 +127,16 @@ class DockerInstanceDeployer:
                         f"[dim]A real run would also create the database [bold]{self.db_name}[/bold], "
                         "install base in it and set the admin password.[/dim]\n"
                     )
+                console.print("Steps a real run would execute:")
+                for number, (name, _step) in enumerate(steps[1:], 2):
+                    console.print(f"  {self._step_text(number, name)[0]}")
                 return True
 
-            self.step = "prepare remote"
-            console.print("[dim]Step 2/7 — Preparing remote directory...[/dim]")
-            if not self._prepare_remote():
+            if not self._run_steps(steps):
                 return False
-            console.print("[green]✓[/green] Remote directory ready")
-
-            self.step = "transfer"
-            console.print("[dim]Step 3/7 — Transferring files...[/dim]")
-            if not self._transfer(tmp_path):
-                return False
-            console.print("[green]✓[/green] Files transferred")
-
-            self.step = "build"
-            console.print("[dim]Step 4/7 — Building Docker image (this may take a while)...[/dim]")
-            if not self._build():
-                return False
-            console.print("[green]✓[/green] Image built")
-
-            self.step = "database"
-            console.print(f"[dim]Step 5/7 — Ensuring database {self.db_name}...[/dim]")
-            if not self._ensure_database():
-                return False
-            console.print("[green]✓[/green] Database ready")
-
-            self.step = "start"
-            console.print("[dim]Step 6/7 — Starting services...[/dim]")
-            if not self._start():
-                return False
-            console.print("[green]✓[/green] Services started")
-
-            self.step = "verify"
-            console.print("[dim]Step 7/7 — Verifying Odoo answers...[/dim]")
-            if not self._verify_odoo_answers():
-                console.print("[red]✗ Odoo did not answer after the deploy[/red]")
-                return False
-            console.print("[green]✓[/green] Odoo answers")
-
             self._probe_public_url()
 
         return True
-
-    def _preflight(self) -> bool:
-        cfg = {**self.cfg, "remote_path": self.remote_path, "db_user": self.db_user, "db_name": self.db_name}
-        console.print("[dim]Pre-flight checks (repository probes can take up to 30 s)...[/dim]")
-        checks = preflight.run(self.project_path, self.auth, cfg, env=self.env)
-        print_checks(console, checks)
-        self.checks = checks
-        self._warnings = [c for c in checks if c["level"] == "warn" and not c["ok"]]
-        return not preflight.blocking(checks)
-
-    def _repeat_warnings(self):
-        if self._warnings:
-            console.print("[yellow]Warnings from the deploy:[/yellow]")
-            print_checks(console, self._warnings)
 
     # ─── secrets ─────────────────────────────────────────────────────────────
 
@@ -359,100 +301,13 @@ class DockerInstanceDeployer:
             if f.is_file():
                 console.print(f"  [cyan]{f.relative_to(tmp)}[/cyan]")
 
-    # ─── SSH / transfer helpers ───────────────────────────────────────────────
+    # ─── database hooks ──────────────────────────────────────────────────────
 
-    def _ssh(self, command: str, agent_forward: bool = False, timeout: int = 600, input: str | None = None) -> bool:
-        cmd, env = build_ssh_cmd(self.auth, self.port, self.user, self.host, command, agent_forward=agent_forward)
-        try:
-            return subprocess.run(cmd, timeout=timeout, env=env, input=input, text=True).returncode == 0
-        except subprocess.TimeoutExpired:
-            # A build or a module install can legitimately take half an hour;
-            # what must not happen is the deploy ending in a traceback that
-            # says nothing about the remote process, which is still running.
-            console.print(
-                f"[red]Timed out after {timeout}s waiting for the VPS. The remote command may still be running.[/red]"
-            )
-            return False
+    def _state_script(self) -> str:
+        return docker_state_script(f"{self.remote_path}/{self.env}", db_name=self.db_name, db_user=self.db_user)
 
-    def _ssh_capture(self, command: str, *, input: str, timeout: int) -> tuple[int, str, str]:
-        cmd, env = build_ssh_cmd(self.auth, self.port, self.user, self.host, command)
-        try:
-            result = subprocess.run(cmd, timeout=timeout, env=env, input=input, text=True, capture_output=True)
-        except subprocess.TimeoutExpired:
-            return 1, "", f"Timed out after {timeout}s waiting for the VPS. The remote command may still be running.\n"
-        return result.returncode, result.stdout, result.stderr
-
-    def _seed_database(self) -> bool:
-        compose_dir = f"{self.remote_path}/{self.env}"
-        directory = seed_dir(self.env)
-        ok, warnings = seed(
-            project_path=self.project_path,
-            env=self.env,
-            source_db=self.seed_database,
-            db_name=self.db_name,
-            state_script=docker_state_script(compose_dir, db_name=self.db_name, db_user=self.db_user),
-            restore_script=lambda has_filestore: docker_restore_script(
-                compose_dir,
-                directory,
-                env=self.env,
-                source_db=self.seed_database,
-                db_name=self.db_name,
-                db_user=self.db_user,
-                domain=self.cfg.get("domain", ""),
-                odoo_version=self.cfg.get("odoo_version", "17.0"),
-                has_filestore=has_filestore,
-            ),
-            run=lambda script, timeout: self._ssh_capture("bash -s", input=script, timeout=timeout),
-            ssh=self._ssh,
-            rsync=self._rsync,
-            console=console,
-        )
-        self.checks += warnings
-        self._warnings += warnings
-        return ok
-
-    def import_database(
-        self,
-        *,
-        source_env: str = "",
-        source_cfg: dict | None = None,
-        file: Path | None = None,
-        dry_run: bool = False,
-    ) -> bool:
-        """Replace this environment's database with another environment's or a file's."""
-        if dry_run:
-            return self._import(source_env, source_cfg, file, dry_run)
-        return record_run(
-            self,
-            "import-db",
-            "docker",
-            lambda: self._import(source_env, source_cfg, file, dry_run),
-            source=source_env or (file.name if file else ""),
-        )
-
-    def _import(self, source_env: str, source_cfg: dict | None, file: Path | None, dry_run: bool) -> bool:
-        console.print(f"\n[bold cyan]Importing a database into {self.env.upper()} on {self.host}[/bold cyan]\n")
-        ok, self.checks = run_import(
-            env=self.env,
-            dest=endpoint(self.env, {**self.cfg, "remote_path": self.remote_path}),
-            source=endpoint(source_env, source_cfg) if source_env else None,
-            file=file,
-            dry_run=dry_run,
-            auth=self.auth,
-            vps=self.cfg["vps"],
-            domain=self.cfg.get("domain", ""),
-            restore_script=functools.partial(docker_restore_script, f"{self.remote_path}/{self.env}"),
-            run=lambda script, timeout: self._ssh_capture("bash -s", input=script, timeout=timeout),
-            ssh=self._ssh,
-            rsync=self._rsync,
-            verify=self._verify_odoo_answers,
-            console=console,
-        )
-        return ok
-
-    def _rsync(self, local: str, remote: str, extra_opts: list[str] | None = None) -> bool:
-        cmd, env = build_rsync_cmd(self.auth, self.port, self.user, self.host, local, remote, extra_opts)
-        return subprocess.run(cmd, env=env).returncode == 0
+    def _restore_script(self, seed_dir: str, **kwargs) -> str:
+        return docker_restore_script(f"{self.remote_path}/{self.env}", seed_dir, **kwargs)
 
     # ─── deployment steps ────────────────────────────────────────────────────
 
@@ -583,32 +438,6 @@ class DockerInstanceDeployer:
         start_cmd = f"cd {self.remote_path}/{self.env} && docker compose up -d"
         return self._ssh(start_cmd)
 
-    def _resolve_admin_login_password(self) -> str:
-        """
-        Return the password of Odoo's `admin` user, generating it once.
-
-        Not the master password: this one is the login. Installing `base`
-        leaves `admin` with the literal "admin" from
-        `base/data/res_users_data.xml`, and the only code that replaces it is
-        the web database manager, which `list_db = False` disables. Creating
-        the database without setting this would publish an Odoo behind the
-        instance's own domain with credentials that are in Odoo's source.
-        """
-        stored = load(self.project_path, self.env).get(ADMIN_LOGIN_PASSWD)
-        if stored:
-            return stored
-
-        generated = random_password()
-        path = save(self.project_path, self.env, {ADMIN_LOGIN_PASSWD: generated})
-        console.print(f"[green]✔[/green] Generated the password of the admin user, stored in {path}")
-        # It is applied by the database step, which only touches a database
-        # whose admin password rkd never set. Saying so here is the
-        # difference between a stored credential and a stored guess: the
-        # secret file is gitignored, so a deploy from another clone lands
-        # exactly in that case.
-        console.print("[dim]  Applied only to a database rkd initialises; an existing one keeps its own.[/dim]")
-        return generated
-
     def _ensure_database(self) -> bool:
         """
         Create the database Odoo will serve, install `base`, and set the
@@ -733,15 +562,7 @@ class DockerInstanceDeployer:
         domain = self.cfg.get("domain", "")
         if not domain:
             return
-        script = (
-            "{\n"
-            "for scheme in http https; do\n"
-            f"  code=$(curl -s -o /dev/null -w '%{{http_code}}' --max-time 10 \"$scheme://\"{shlex.quote(domain)})\n"
-            '  echo "$scheme=$code:$?"\n'
-            "done\n"
-            "exit 0\n"
-            "}\n"
-        )
+        script = "\n".join(["{", *preflight.public_url_lines(domain), "exit 0", "}"]) + "\n"
         cmd, env = build_ssh_cmd(self.auth, self.port, self.user, self.host, "bash -s")
         try:
             out = subprocess.run(cmd, input=script, text=True, capture_output=True, timeout=60, env=env).stdout
@@ -766,11 +587,3 @@ class DockerInstanceDeployer:
         except Exception:
             pass
         return self.project_path.name
-
-    def health_check(self) -> bool:
-        """Verify Odoo is responding on the VPS."""
-        domain = self.cfg.get("domain", "")
-        if not domain:
-            return False
-        cmd = f"curl -sf --max-time 10 https://{domain}/web/health -o /dev/null"
-        return self._ssh(cmd)

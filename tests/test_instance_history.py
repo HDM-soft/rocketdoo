@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from rocketdoo.core import history
-from rocketdoo.core.instance import deployer_docker, deployer_native
+from rocketdoo.core.instance import base
 from tests.test_instance_import import KINDS, _deployer
 
 
@@ -103,8 +103,7 @@ class TestFailedStep:
 @KINDS
 class TestImportHistory:
     def _stub(self, monkeypatch, ok=True):
-        for module in (deployer_docker, deployer_native):
-            monkeypatch.setattr(module, "run_import", lambda **kw: (ok, []))
+        monkeypatch.setattr(base, "run_import", lambda **kw: (ok, []))
 
     def test_file_source_is_the_basename(self, tmp_path, monkeypatch, kind):
         self._stub(monkeypatch)

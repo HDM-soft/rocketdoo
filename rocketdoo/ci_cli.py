@@ -15,6 +15,7 @@ from rich.console import Console
 
 from rocketdoo import __version__
 from rocketdoo.core.addons_path import CONTAINER_ADDONS_ROOT, discover, ensure_addons_path
+from rocketdoo.core.ci import DEFAULT_INSTALL_TRIGGER, INSTALL_TRIGGERS, WORKFLOW_RELATIVE_PATH
 from rocketdoo.core.edition_setup import add_enterprise_to_odoo_conf
 from rocketdoo.core.gitman_config import sync_odoo_conf_with_gitman
 from rocketdoo.core.models.profiles import RELEASES
@@ -26,10 +27,6 @@ console = Console()
 
 PG_PASS_TEMPLATE = Path(__file__).resolve().parent / "templates" / "odoo_pg_pass"
 WORKFLOW_TEMPLATE_DIR = Path(__file__).resolve().parent / "templates" / "ci"
-WORKFLOW_RELATIVE_PATH = Path(".github") / "workflows" / "rkd-ci.yml"
-
-INSTALL_TRIGGERS = ("pull_request", "push", "manual", "never")
-DEFAULT_INSTALL_TRIGGER = "pull_request"
 
 
 @click.group(name="ci")

@@ -17,6 +17,8 @@ when the database does.
 """
 
 import shlex
+from collections.abc import Callable
+from functools import partial
 
 from .config_manager import invalid_identifiers, major_version
 
@@ -27,6 +29,8 @@ FILESTORE_FILE = "filestore.tar.gz"
 FILESTORE_ROOT = "/var/lib/odoo/filestore"
 SEEDED_MARK = "rkd.seeded_from"
 IGNORED_STATEMENTS = "ignored some statements"
+DROP_FAILED = "the half restored database could not be dropped: Odoo was left stopped, restore again before starting it"
+_DROP_RETRIES = 15
 RESTORE_WARNING = f"warning: pg_restore {IGNORED_STATEMENTS}"
 PLAIN_RESTORE_WARNING = f"warning: psql {IGNORED_STATEMENTS}"
 STATE_PREFIX = "rkd_seed_state="
@@ -36,6 +40,11 @@ NEUTRALIZE_SKIPPED = "warning: odoo neutralize skipped"
 _SQL_HEREDOC = "RKD_SQL_EOF"
 _ENVIRONMENTS = ("stage", "prod")
 _DUMP_FORMATS = ("custom", "plain")
+# pg_restore exits 1 both when it skips statements and when it fails for good.
+_IGNORED_ERRORS = "errors ignored on restore"
+_FATAL_ERRORS = (
+    "COPY failed|server closed the connection|no connection to the server|terminating connection|No space left on device"
+)
 
 _MAILPIT_NAME = "Mailpit (rkd)"
 _MAILPIT_HOST = "mailpit"
@@ -144,7 +153,8 @@ def _script(
     prefix: str,
     auth: str,
     filestore_runner: str,
-    prologue: str,
+    prologue: Callable[[list[str]], str],
+    restart: str,
     seed_dir: str,
     env: str,
     source_db: str,
@@ -157,7 +167,10 @@ def _script(
     replace: bool = False,
     dump_format: str = "custom",
     mark: str = "",
+    exact: bool = False,
 ) -> str:
+    if exact and not replace:
+        raise ValueError("an exact restore always replaces the database")
     if dump_format not in _DUMP_FORMATS:
         raise ValueError(f"unknown dump format {dump_format!r}: expected one of {_DUMP_FORMATS}")
     bad = invalid_identifiers(db_name, db_user)
@@ -172,6 +185,13 @@ def _script(
     tarball = shlex.quote(f"{seed_dir}/{FILESTORE_FILE}")
     psql = f"{prefix} psql{auth}"
     in_db = f"{psql} -d {db} -tAc"
+    # Both archives are read in full before anything is stopped or dropped: a
+    # truncated dump still has a valid table of contents.
+    checks = []
+    if replace and dump_format == "custom":
+        checks.append(f"{prefix} pg_restore -f /dev/null < {dump}")
+    if exact and has_filestore:
+        checks.append(f"gzip -t {tarball}")
     marked = f"SELECT 1 FROM ir_config_parameter WHERE key = {_literal(SEEDED_MARK)}"
     initialised = "SELECT 1 FROM ir_module_module WHERE name = 'base' AND state = 'installed'"
     drop = f"{prefix} dropdb{auth} --if-exists {db}"
@@ -179,8 +199,36 @@ def _script(
     lines = [
         "{",
         "set -e",
-        prologue,
-        f'fail() {{ {drop} || true; exit "$1"; }}',
+        # The output waits in a file: a session that dies turns stderr into a
+        # broken pipe, and the write that finds out would kill the script.
+        "log=$(mktemp)",
+        'exec 4>&2 >"$log" 2>&1',
+        "stopped=",
+        "partial=",
+        "finish() {",
+        "  rc=$?",
+        "  trap '' HUP INT TERM PIPE",
+        "  set +e",
+        # Odoo never comes back up on a database that was not restored and
+        # neutralized to the end. Retried because PostgreSQL may be restarting.
+        '  if [ -n "$partial" ]; then',
+        f"    for _ in $(seq 1 {_DROP_RETRIES}); do",
+        f"      if {drop}; then partial=; break; fi",
+        "      sleep 2",
+        "    done",
+        "  fi",
+        '  if [ -n "$partial" ]; then',
+        f'    echo "{DROP_FAILED}"',
+        '  elif [ -n "$stopped" ]; then',
+        f"    {restart}",
+        "  fi",
+        '  cat "$log" >&4',
+        '  rm -f "$log"',
+        '  exit "$rc"',
+        "}",
+        "trap finish EXIT",
+        "trap 'exit 129' HUP INT TERM",
+        prologue(checks),
     ]
     if replace:
         lines.append(drop)
@@ -201,6 +249,7 @@ def _script(
         ]
     if has_filestore:
         lines.append(f"{filestore_runner} {shlex.quote(_filestore_snippet(source_db, db_name))} < {tarball}")
+    lines.append("partial=1")
     lines.append(f"{prefix} createdb{auth} -E UTF8 -T template0 --lc-collate=C -O {user} {db}")
     if dump_format == "plain":
         lines += [
@@ -209,33 +258,39 @@ def _script(
             "rc=$?",
             "set -e",
             f"cat {errors} >&2",
-            'if [ "$rc" -ne 0 ]; then echo "psql failed" >&2; fail "$rc"; fi',
+            'if [ "$rc" -ne 0 ]; then echo "psql failed" >&2; exit "$rc"; fi',
             f"if grep -q 'ERROR:' {errors}; then echo \"{PLAIN_RESTORE_WARNING}\" >&2; fi",
         ]
     else:
         lines += [
-            # Exit 1 is "restored, some statements ignored" -- usually the roles and
-            # ACLs --no-owner/--no-acl already skip -- so it is a warning and not a
-            # failure, but never silent: it can also hide real data loss. Above 1
-            # nothing usable was restored, and the database is dropped so a rerun
-            # starts clean.
+            # "Restored, some statements ignored" -- usually the roles and ACLs
+            # --no-owner/--no-acl already skip -- is a warning, never silent. Any
+            # other failure drops the database so a rerun starts clean.
             "set +e",
-            f"{prefix} pg_restore{auth} -d {db} --no-owner --no-acl --role={user} < {dump}",
+            f"messages=$({{ {prefix} env LC_ALL=C pg_restore{auth} -d {db} --no-owner --no-acl --role={user} < {dump}; }} 2>&1)",
             "rc=$?",
             "set -e",
-            'if [ "$rc" -gt 1 ]; then echo "pg_restore failed" >&2; fail "$rc"; fi',
-            f'if [ "$rc" -eq 1 ]; then echo "{RESTORE_WARNING}" >&2; fi',
+            'if [ -n "$messages" ]; then printf \'%s\\n\' "$messages" >&2; fi',
+            'if [ "$rc" -ne 0 ]; then',
+            f'  if [ "$rc" -eq 1 ] && grep -q \'{_IGNORED_ERRORS}\' <<<"$messages" && ! grep -qE \'{_FATAL_ERRORS}\' <<<"$messages"; then',
+            f'    echo "{RESTORE_WARNING}" >&2',
+            "  else",
+            '    echo "pg_restore failed" >&2',
+            '    exit "$rc"',
+            "  fi",
+            "fi",
         ]
-    lines += [
-        f"{psql} -d {db} -v ON_ERROR_STOP=1 -1 -q -f - <<'{_SQL_HEREDOC}' || fail 1",
-        sql.rstrip("\n"),
-        _SQL_HEREDOC,
-    ]
-    if runs_odoo_neutralize(env, odoo_version):
-        lines.append(f"{odoo_neutralize} -d {db} --logfile= < /dev/null || fail 1")
-    elif env == "stage":
-        lines.append(f'echo "{NEUTRALIZE_SKIPPED}" >&2')
-    lines.append("}")
+    if not exact:
+        lines += [
+            f"{psql} -d {db} -v ON_ERROR_STOP=1 -1 -q -f - <<'{_SQL_HEREDOC}'",
+            sql.rstrip("\n"),
+            _SQL_HEREDOC,
+        ]
+        if runs_odoo_neutralize(env, odoo_version):
+            lines.append(f"{odoo_neutralize} -d {db} --logfile= < /dev/null")
+        elif env == "stage":
+            lines.append(f'echo "{NEUTRALIZE_SKIPPED}" >&2')
+    lines += ["partial=", "}"]
     return "\n".join(lines) + "\n"
 
 
@@ -296,27 +351,17 @@ def native_state_script(*, db_name: str) -> str:
     return _state_script(prefix="sudo -u postgres", auth="", prologue=":", db_name=db_name)
 
 
-_EXIT_ON_SIGNAL = "trap 'exit 129' HUP INT TERM"
-
-
-def _docker_prologue(compose_dir: str, replace: bool) -> str:
+def _docker_prologue(compose_dir: str, replace: bool, checks: list[str]) -> str:
     cd = f"cd {shlex.quote(compose_dir)}"
     if not replace:
         return cd
-    return "\n".join(
-        [
-            cd,
-            "trap 'docker compose up -d web </dev/null >/dev/null 2>&1' EXIT",
-            _EXIT_ON_SIGNAL,
-            "docker compose stop web </dev/null",
-        ]
-    )
+    return "\n".join([cd, *checks, "stopped=1", "docker compose stop web </dev/null"])
 
 
-def _native_prologue(replace: bool) -> str:
+def _native_prologue(replace: bool, checks: list[str]) -> str:
     if not replace:
         return ":"
-    return "\n".join(["trap 'sudo systemctl start odoo >/dev/null 2>&1' EXIT", _EXIT_ON_SIGNAL, "sudo systemctl stop odoo"])
+    return "\n".join([*checks, "stopped=1", "sudo systemctl stop odoo"])
 
 
 def docker_restore_script(
@@ -333,6 +378,7 @@ def docker_restore_script(
     replace: bool = False,
     dump_format: str = "custom",
     mark: str = "",
+    exact: bool = False,
 ) -> str:
     """Restore the seed into the `db` service of the compose at `compose_dir`."""
     return _script(
@@ -341,7 +387,8 @@ def docker_restore_script(
         filestore_runner="docker compose run --rm -T --no-deps -l traefik.enable=false --entrypoint sh web -c",
         odoo_neutralize="docker compose run --rm -T --no-deps -l traefik.enable=false web odoo neutralize",
         odoo_version=odoo_version,
-        prologue=_docker_prologue(compose_dir, replace),
+        prologue=partial(_docker_prologue, compose_dir, replace),
+        restart="docker compose up -d web </dev/null",
         seed_dir=seed_dir,
         env=env,
         source_db=source_db,
@@ -352,6 +399,7 @@ def docker_restore_script(
         replace=replace,
         dump_format=dump_format,
         mark=mark,
+        exact=exact,
     )
 
 
@@ -368,6 +416,7 @@ def native_restore_script(
     replace: bool = False,
     dump_format: str = "custom",
     mark: str = "",
+    exact: bool = False,
 ) -> str:
     """Restore the seed into the system PostgreSQL, as the `postgres` user."""
     return _script(
@@ -376,7 +425,8 @@ def native_restore_script(
         filestore_runner="sudo -u odoo sh -c",
         odoo_neutralize="sudo -u odoo odoo neutralize -c /etc/odoo/odoo.conf",
         odoo_version=odoo_version,
-        prologue=_native_prologue(replace),
+        prologue=partial(_native_prologue, replace),
+        restart="sudo systemctl start odoo",
         seed_dir=seed_dir,
         env=env,
         source_db=source_db,
@@ -387,4 +437,5 @@ def native_restore_script(
         replace=replace,
         dump_format=dump_format,
         mark=mark,
+        exact=exact,
     )

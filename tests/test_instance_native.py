@@ -27,7 +27,7 @@ import yaml
 from click.testing import CliRunner
 
 from rocketdoo.cli import main
-from rocketdoo.core.instance import deployer_native, secrets_store, ssh_utils
+from rocketdoo.core.instance import base, deployer_native, secrets_store, ssh_utils
 
 
 class _RecordingRun:
@@ -100,7 +100,7 @@ def _deploy(tmp_path, monkeypatch, *, fail_on: str = "", **overrides) -> tuple[b
     (tmp_path / "addons").mkdir(exist_ok=True)
     monkeypatch.setattr(ssh_utils, "check_sshpass", lambda: True)
     run = _RecordingRun(fail_on=fail_on)
-    monkeypatch.setattr(deployer_native.subprocess, "run", run)
+    monkeypatch.setattr(base.subprocess, "run", run)
     deployer = deployer_native.NativeInstanceDeployer("prod", _config(**overrides), tmp_path)
     return deployer.deploy(), run
 
@@ -381,7 +381,7 @@ class TestTheSequence:
             raise subprocess.TimeoutExpired(args, kwargs.get("timeout", 0))
 
         monkeypatch.setattr(ssh_utils, "check_sshpass", lambda: True)
-        monkeypatch.setattr(deployer_native.subprocess, "run", timing_out)
+        monkeypatch.setattr(base.subprocess, "run", timing_out)
         deployer = deployer_native.NativeInstanceDeployer("prod", _config(), tmp_path)
 
         assert deployer.deploy() is False
@@ -389,7 +389,7 @@ class TestTheSequence:
     def test_the_dry_run_lists_the_steps_the_deploy_runs(self, tmp_path, monkeypatch):
         monkeypatch.setattr(ssh_utils, "check_sshpass", lambda: True)
         run = _RecordingRun()
-        monkeypatch.setattr(deployer_native.subprocess, "run", run)
+        monkeypatch.setattr(base.subprocess, "run", run)
         deployer = deployer_native.NativeInstanceDeployer("prod", _config(), tmp_path)
 
         with deployer_native.console.capture() as planned:

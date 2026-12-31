@@ -1,5 +1,6 @@
 """Format detection, validation and staging of imported databases (#357)."""
 
+import hashlib
 import os
 import stat
 import subprocess
@@ -263,3 +264,45 @@ def test_an_uppercase_sql_extension_is_recognised(tmp_path):
 def test_the_database_name_is_quoted_inside_the_filestore_test_too():
     script = db_import.export_script({**DOCKER_SRC, "db_name": "my db"}, "/var/tmp/s")
     assert "[ -d '/var/lib/odoo/filestore/my db' ]" in script.replace("'\"'\"'", "'")
+
+
+@pytest.mark.parametrize(
+    ("dest", "source", "digest"),
+    [
+        (DOCKER_DEST, DOCKER_SRC, "a1abcbd5065e716d"),
+        (DOCKER_DEST, NATIVE_SRC, "ece1fee00f0c7758"),
+        (NATIVE_DEST, DOCKER_SRC, "2b51e2a587ec5386"),
+        (DOCKER_DEST, None, "717273a5cb5b203b"),
+        (NATIVE_DEST, None, "7ae0ab3e579ecacd"),
+    ],
+)
+def test_the_facts_script_text_is_pinned(dest, source, digest):
+    assert hashlib.sha256(db_import.facts_script(dest, source).encode()).hexdigest()[:16] == digest
+
+
+@pytest.mark.parametrize(("tar_status", "succeeds"), [(0, True), (1, True), (2, False)])
+def test_the_export_tolerates_tar_exit_one_and_fails_from_two(tmp_path, tar_status, succeeds):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    filestore = tmp_path / "filestore"
+    (filestore / "odoo_prod").mkdir(parents=True)
+    stubs = {
+        "sudo": '#!/bin/sh\nshift 2\nexec "$@"\n',
+        "pg_dump": "#!/bin/sh\nprintf PGDMPdata\n",
+        "tar": f"#!/bin/sh\nprintf tarbytes\nexit {tar_status}\n",
+    }
+    for name, body in stubs.items():
+        (bin_dir / name).write_text(body)
+        (bin_dir / name).chmod(0o755)
+    script = db_import.export_script(NATIVE_SRC, str(tmp_path / "seed"))
+
+    result = subprocess.run(
+        ["bash", "-s"],
+        input=script.replace(db_import.FILESTORE_ROOT, str(filestore)),
+        text=True,
+        capture_output=True,
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path)},
+    )
+
+    assert (result.returncode == 0) is succeeds
+    assert (db_import.parse_filestore(result.stdout) is True) is succeeds
